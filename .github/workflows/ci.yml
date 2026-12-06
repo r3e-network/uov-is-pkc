@@ -1,0 +1,111 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  rust:
+    name: rust ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --release --all-targets -- -D warnings
+
+      - name: Build
+        run: cargo build --release
+
+      # The reference vectors pin key generation, expansion, signing and verification against the
+      # pqov reference implementation byte for byte. A failure here means this crate no longer
+      # computes the same values as the reference.
+      - name: Test
+        run: cargo test --release
+
+      - name: Documentation
+        run: cargo doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  abi:
+    name: c abi ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the library
+        run: cargo build --release
+
+      # The smoke test is compiled against the published header and linked against the real shared
+      # library, so the header cannot drift from the implementation.
+      - name: Compile and run the C smoke test (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          cc -std=c99 -Wall -Wextra -Werror -I include -o abi_smoke tests/abi_smoke.c \
+            -L target/release -luov_is_pkc -Wl,-rpath,"$PWD/target/release"
+          ./abi_smoke
+
+      - name: Compile and run the C smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cl /nologo /W4 /WX /I include tests\abi_smoke.c /Fe:abi_smoke.exe /link /LIBPATH:target\release uov_is_pkc.lib
+          $env:PATH = "$PWD\target\release;$env:PATH"
+          .\abi_smoke.exe
+
+  msrv:
+    name: minimum supported rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.85.0
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check
+        run: cargo check --all-targets
+
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Audit
+        run: cargo audit --deny warnings

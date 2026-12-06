@@ -1,0 +1,32 @@
+[package]
+name = "uov-is-pkc"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "UOV-Is-pkc (OV(16,160,64)-pkc) post-quantum signature scheme: key generation, signing and verification, with a C ABI for foreign callers"
+license = "MIT"
+repository = "https://github.com/r3e-network/uov-is-pkc"
+homepage = "https://github.com/r3e-network/uov-is-pkc"
+documentation = "https://docs.rs/uov-is-pkc"
+readme = "README.md"
+keywords = ["cryptography", "post-quantum", "uov", "signature", "pqc"]
+categories = ["cryptography"]
+
+[lib]
+name = "uov_is_pkc"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[dependencies]
+aes = "0.8"
+sha3 = "0.10"
+subtle = "2.6"
+zeroize = { version = "1.8", features = ["derive"] }
+
+[dev-dependencies]
+hex = "0.4"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

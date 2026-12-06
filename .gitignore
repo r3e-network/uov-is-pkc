@@ -1,0 +1,14 @@
+# Build artefacts
+/target
+**/*.rs.bk
+
+# The C ABI smoke test is compiled into the crate root by hand and by CI.
+abi_smoke
+abi_smoke.exe
+
+# Editors and operating systems
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
