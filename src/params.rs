@@ -79,10 +79,18 @@ pub const MAX_VINEGAR_ATTEMPTS: usize = 256;
 
 /// Index of entry `(i, j)` of an upper-triangular `dim x dim` batched matrix, `j >= i`.
 ///
-/// Rows are stored consecutively, row `i` holding `dim - i` entries.
+/// Rows are stored consecutively, row `i` holding `dim - i` entries, so row `i` starts after
+/// `dim + (dim - 1) + ... + (dim - i + 1)` entries. That sum is `i * (2 * dim - i + 1) / 2`, which
+/// is exact because one of `i` and `2 * dim - i + 1` is always even.
+///
+/// The closed form matters: writing the sum as `i * dim - i * (i - 1) / 2` subtracts `1` from `i`
+/// before multiplying by it, which underflows `usize` on the first row. Release builds wrap and
+/// happen to give the right answer, but every debug build panics, so the whole crate would be
+/// unusable outside `--release`.
 #[inline]
 pub const fn tri_index(i: usize, j: usize, dim: usize) -> usize {
-    i * dim - i * (i - 1) / 2 + (j - i)
+    debug_assert!(i <= j && j < dim, "entry is inside the upper triangle");
+    i * (2 * dim - i + 1) / 2 + (j - i)
 }
 
 #[cfg(test)]

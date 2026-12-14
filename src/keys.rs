@@ -6,7 +6,7 @@
 //! keystream. The public key is finally derived from the central map and `O` by the two transforms
 //! at the bottom of this file, which is the whole of UOV key generation.
 
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::gf16;
 use crate::hash;
@@ -61,11 +61,13 @@ pub struct SecretKey(Vec<u8>);
 
 impl SecretKey {
     /// Wraps `bytes`, rejecting anything that is not exactly one secret key.
-    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, Error> {
+    pub fn from_bytes(mut bytes: Vec<u8>) -> Result<Self, Error> {
         if bytes.len() != SECRET_KEY_BYTES {
+            let actual = bytes.len();
+            bytes.zeroize();
             return Err(Error::InvalidLength {
                 expected: SECRET_KEY_BYTES,
-                actual: bytes.len(),
+                actual,
             });
         }
         Ok(Self(bytes))
@@ -80,24 +82,24 @@ impl SecretKey {
     pub fn seed(&self) -> &[u8] {
         &self.0[..SK_SEED_BYTES]
     }
+}
 
-    /// The oil-space matrix `O`: `O` columns of `V` elements, `V_BYTE` bytes each.
-    pub(crate) fn oil_space(&self) -> &[u8] {
-        let start = SK_SEED_BYTES;
-        &self.0[start..start + V_BYTE * O]
-    }
+/// The oil-space matrix `O` of a secret key in wire form: `O` columns of `V` elements, `V_BYTE`
+/// bytes each.
+pub(crate) fn oil_space(bytes: &[u8]) -> &[u8] {
+    &bytes[SK_SEED_BYTES..SK_SEED_BYTES + V_BYTE * O]
+}
 
-    /// `P1`, the batched upper-triangular vinegar-vinegar part of the central map.
-    pub(crate) fn p1(&self) -> &[u8] {
-        let start = SK_SEED_BYTES + V_BYTE * O;
-        &self.0[start..start + P1_BYTES]
-    }
+/// `P1` of a secret key in wire form, the batched upper-triangular vinegar-vinegar part of the
+/// central map.
+pub(crate) fn p1(bytes: &[u8]) -> &[u8] {
+    let start = SK_SEED_BYTES + V_BYTE * O;
+    &bytes[start..start + P1_BYTES]
+}
 
-    /// `S`, the batched `V x O` vinegar-oil part of the central map.
-    pub(crate) fn s(&self) -> &[u8] {
-        let start = SK_SEED_BYTES + V_BYTE * O + P1_BYTES;
-        &self.0[start..]
-    }
+/// `S` of a secret key in wire form, the batched `V x O` vinegar-oil part of the central map.
+pub(crate) fn s(bytes: &[u8]) -> &[u8] {
+    &bytes[SK_SEED_BYTES + V_BYTE * O + P1_BYTES..]
 }
 
 impl core::fmt::Debug for SecretKey {
@@ -172,8 +174,18 @@ impl core::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// Expands a compressed public key into `P1 || P2 || P3`.
+///
+/// # Panics
+///
+/// Panics if `compressed` is not exactly [`PUBLIC_KEY_BYTES`] long, in debug and release
+/// profiles alike. The C ABI validates lengths before calling this, so no caller outside the
+/// crate can reach the panic through the foreign interface.
 pub fn expand_public_key(compressed: &[u8]) -> Vec<u8> {
-    debug_assert_eq!(compressed.len(), PUBLIC_KEY_BYTES);
+    assert_eq!(
+        compressed.len(),
+        PUBLIC_KEY_BYTES,
+        "compressed public key is {PUBLIC_KEY_BYTES} bytes"
+    );
     let mut expanded = vec![0u8; EXPANDED_PUBLIC_KEY_BYTES];
     let seed: &[u8; PK_SEED_BYTES] = compressed[..PK_SEED_BYTES]
         .try_into()
@@ -187,106 +199,96 @@ pub fn expand_public_key(compressed: &[u8]) -> Vec<u8> {
 ///
 /// The same seed always produces the same key pair: key generation is a pure function of the seed,
 /// which is what lets a wallet store 32 bytes instead of 348,704.
+///
+/// Both keys are generated where they will live. The secret key's `P1 || S` region starts as the
+/// keystream `P1 || P2`, the two triangular transforms accumulate into `S` in place, and every
+/// entry of `P3` is written into the public key as soon as it is known, so no second buffer of
+/// either size is ever allocated or has to be wiped. `P3` is read off `S` after the first transform
+/// only, which is the intermediate value the scheme defines it on. The intermediates that do hold
+/// secret material — the hashed seed, the oil space and its prepared form — are wiped when this
+/// function returns.
 pub fn keypair_from_seed(seed: &[u8; SK_SEED_BYTES]) -> (PublicKey, SecretKey) {
     // pk_seed || O = SHAKE-256(sk_seed), 16 + 3,072 bytes.
-    let mut material = vec![0u8; PK_SEED_BYTES + V_BYTE * O];
+    let mut material = Zeroizing::new(vec![0u8; PK_SEED_BYTES + V_BYTE * O]);
     hash::hash_into(&[seed], &mut material);
     let (pk_seed, oil_space) = material.split_at(PK_SEED_BYTES);
 
-    // P1 || P2 = the AES-128-CTR keystream of pk_seed.
-    let mut central = vec![0u8; P1_BYTES + P2_BYTES];
+    // The oil space as one row of prepared scalars per vinegar index: row `k` holds `O[i][k]` for
+    // every oil row `i`. That is the form every product below multiplies by, and each element is
+    // used between 64 and 96 times, so each is prepared once here.
+    let mut elements = Zeroizing::new(vec![0u8; V * O]);
+    for k in 0..V {
+        for i in 0..O {
+            let packed = &oil_space[i * V_BYTE..(i + 1) * V_BYTE];
+            elements[k * O + i] = gf16::get(packed, k);
+        }
+    }
+    let oil = gf16::Scalars::new(O, &elements);
+
+    // P1 || P2 = the AES-128-CTR keystream of pk_seed, generated straight into the secret key,
+    // where the same bytes are P1 and the starting value of S.
+    let mut sk = SecretKey(vec![0u8; SECRET_KEY_BYTES]);
+    let secret = &mut sk.0;
+    secret[..SK_SEED_BYTES].copy_from_slice(seed);
+    secret[SK_SEED_BYTES..SK_SEED_BYTES + V_BYTE * O].copy_from_slice(oil_space);
     let seed_array: &[u8; PK_SEED_BYTES] = pk_seed.try_into().expect("16-byte prefix");
-    prng::expand(seed_array, &mut central);
-    let (p1, p2) = central.split_at(P1_BYTES);
+    let central = &mut secret[SK_SEED_BYTES + V_BYTE * O..];
+    prng::expand(seed_array, central);
+    let (p1, s) = central.split_at_mut(P1_BYTES);
 
-    // The two key-generation transforms. `S` starts as `P2` and accumulates both products;
-    // `P3` is read off the intermediate value, exactly as the reference does.
-    let mut s = p2.to_vec();
-    trimat_madd(&mut s, p1, oil_space);
-    let mut p3 = vec![0u8; P3_BYTES];
-    upper_mat_tr_x_mat(&mut p3, oil_space, &s);
-    trimat_tr_madd(&mut s, p1, oil_space);
-
-    let mut public = Vec::with_capacity(PUBLIC_KEY_BYTES);
-    public.extend_from_slice(pk_seed);
-    public.extend_from_slice(&p3);
-
-    let mut secret = Vec::with_capacity(SECRET_KEY_BYTES);
-    secret.extend_from_slice(seed);
-    secret.extend_from_slice(oil_space);
-    secret.extend_from_slice(p1);
-    secret.extend_from_slice(&s);
-
-    (PublicKey(public), SecretKey(secret))
-}
-
-/// `C += P1 * O`, where `P1` is a batched upper-triangular `V x V` matrix read as a full matrix
-/// with zeros below the diagonal, and `O` is the oil-space matrix stored as `O` columns of `V`
-/// elements. `C` is a batched `V x O` matrix in row-major order.
-///
-/// This is `batch_trimat_madd` of the reference implementation.
-fn trimat_madd(c: &mut [u8], trimat: &[u8], oil_space: &[u8]) {
+    // S += P1 * O. Entry (i, i + k) of P1, a whole row of the triangle, multiplies oil row i + k
+    // into row i of S; the sources of a row are gathered so that the row is one dispatch.
+    let mut sources: Vec<&[u8; BATCH]> = Vec::with_capacity(V);
     for i in 0..V {
-        for j in 0..O {
-            let column = &oil_space[j * V_BYTE..(j + 1) * V_BYTE];
-            let target = &mut c[(i * O + j) * BATCH..(i * O + j + 1) * BATCH];
-            for k in i..V {
-                let entry = tri_index(i, k, V) * BATCH;
-                gf16::madd(target, &trimat[entry..entry + BATCH], gf16::get(column, k));
-            }
-        }
+        let start = tri_index(i, i, V) * BATCH;
+        let row = &p1[start..start + (V - i) * BATCH];
+        sources.clear();
+        sources.extend(row.as_chunks::<BATCH>().0);
+        gf16::madd_each_run::<BATCH>(row_of(s, i), &sources, &oil, i..V);
     }
-}
 
-/// `C += P1^T * O`, the same product with `P1` transposed.
-///
-/// This is `batch_trimatTr_madd` of the reference implementation.
-fn trimat_tr_madd(c: &mut [u8], trimat: &[u8], oil_space: &[u8]) {
-    for i in 0..V {
-        for j in 0..O {
-            let column = &oil_space[j * V_BYTE..(j + 1) * V_BYTE];
-            let target = &mut c[(i * O + j) * BATCH..(i * O + j + 1) * BATCH];
-            for k in 0..=i {
-                let entry = tri_index(k, i, V) * BATCH;
-                gf16::madd(target, &trimat[entry..entry + BATCH], gf16::get(column, k));
-            }
-        }
-    }
-}
-
-/// `P3 = upper(O^T * S)`: the upper triangle, diagonal included, of the product of the transposed
-/// oil-space matrix with the batched `V x O` matrix `S`. Only the triangle is written, so the
-/// result does not depend on what `p3` held beforehand.
-///
-/// This is `batch_upper_matTr_x_mat` of the reference implementation.
-fn upper_mat_tr_x_mat(p3: &mut [u8], oil_space: &[u8], s: &[u8]) {
-    let mut row = vec![0u8; O * BATCH];
-    for i in 0..O {
-        row.fill(0);
-        let column = &oil_space[i * V_BYTE..(i + 1) * V_BYTE];
+    // P3 = upper(T + T^T) for T = O * S, read off S as it is now: the second transform below
+    // changes S and must not be part of this product. Column j of T collects one product per row k
+    // of S, the block S[k][j] scaled by oil row k, which is one run; every entry of the column
+    // then goes to the public key at once, into the mirrored entry when it lies below the diagonal,
+    // so that entry (a, b) of the triangle ends up as T[a][b] + T[b][a].
+    let mut public = vec![0u8; PUBLIC_KEY_BYTES];
+    public[..PK_SEED_BYTES].copy_from_slice(pk_seed);
+    let p3 = &mut public[PK_SEED_BYTES..];
+    let mut column = Zeroizing::new(vec![0u8; O * BATCH]);
+    let mut blocks: Vec<&[u8; BATCH]> = Vec::with_capacity(V);
+    for j in 0..O {
+        column.fill(0);
+        blocks.clear();
         for k in 0..V {
-            let scalar = gf16::get(column, k);
-            if scalar == 0 {
-                continue;
-            }
-            gf16::madd(&mut row, &s[k * O * BATCH..(k + 1) * O * BATCH], scalar);
+            let at = (k * O + j) * BATCH;
+            blocks.push(s[at..at + BATCH].try_into().expect("one block per row"));
         }
-        // The reference walks the triangle from the diagonal outwards: iteration `i` writes row `i`
-        // of the upper triangle outright and folds its strict lower half into the mirrored upper
-        // positions. An entry therefore ends up as `row_a[b] + row_b[a]`, which is what cancels the
-        // oil-oil cross terms of the public map.
-        for j in 0..i {
-            let entry = tri_index(j, i, O) * BATCH;
-            gf16::add(
-                &mut p3[entry..entry + BATCH],
-                &row[j * BATCH..(j + 1) * BATCH],
-            );
-        }
-        for j in i..O {
-            let entry = tri_index(i, j, O) * BATCH;
-            p3[entry..entry + BATCH].copy_from_slice(&row[j * BATCH..(j + 1) * BATCH]);
+        gf16::madd_each_run::<BATCH>(&mut column, &blocks, &oil, 0..V);
+        for (i, block) in column.as_chunks::<BATCH>().0.iter().enumerate() {
+            let (a, b) = if i <= j { (i, j) } else { (j, i) };
+            let at = tri_index(a, b, O) * BATCH;
+            gf16::add(&mut p3[at..at + BATCH], block);
         }
     }
+
+    // S += P1^T * O: entry (k, i) of P1, k <= i, lies in row k of the triangle and multiplies oil
+    // row k into row i of S.
+    for i in 0..V {
+        sources.clear();
+        for k in 0..i + 1 {
+            let at = tri_index(k, i, V) * BATCH;
+            sources.push(p1[at..at + BATCH].try_into().expect("one block per entry"));
+        }
+        gf16::madd_each_run::<BATCH>(row_of(s, i), &sources, &oil, 0..i + 1);
+    }
+
+    (PublicKey(public), sk)
+}
+
+/// Row `i` of a batched matrix of `V` rows and `O` blocks of `BATCH` bytes: `O` consecutive blocks.
+fn row_of(matrix: &mut [u8], i: usize) -> &mut [u8] {
+    &mut matrix[i * O * BATCH..(i + 1) * O * BATCH]
 }
 
 #[cfg(test)]

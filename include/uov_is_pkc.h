@@ -30,15 +30,16 @@
  *
  * Buffer discipline
  * -----------------
- * Every buffer is accompanied by its length, and the length is checked before the pointer is
- * dereferenced. A caller that passes a short buffer receives UOV_IS_PKC_INVALID_ARGUMENT; no
- * out-of-bounds read or write is possible through this interface. Output buffers must be at least
- * the stated length and are fully overwritten on success.
+ * Supply exact sizes for all fixed-width values. A null message is allowed
+ * only for length zero. Outputs must not overlap each other or any input.
+ * Invalid lengths, address wrap and overlapping outputs return -2. Failed
+ * calls leave outputs unchanged. Each caller must provide real storage for
+ * the declared lengths, keep inputs initialized and stable, and grant
+ * exclusive write access to outputs. Length checks cannot verify allocation
+ * sizes or prevent a caller from supplying an invalid pointer.
  *
- * Secret material
- * ---------------
- * The library zeroes its own working copies of secret material before returning. It cannot zero the
- * caller's buffers, so a caller that holds a secret key is responsible for clearing it.
+ * Use authenticated secret keys from keypair generation. The signer does
+ * not rederive the complete key. Callers must wipe seeds and secret buffers.
  */
 
 #ifndef UOV_IS_PKC_H

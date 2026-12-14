@@ -1,0 +1,6 @@
+# cargo-fuzz working directories. The corpus is regenerated on every run and the artifacts are
+# crash inputs, which belong in an issue or a CI upload rather than in the tree.
+target
+corpus
+artifacts
+coverage

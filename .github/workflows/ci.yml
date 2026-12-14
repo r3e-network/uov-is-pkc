@@ -30,6 +30,11 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
 
+      # The fuzz crate is a separate workspace, so `--all` at the root does not reach it.
+      - name: Format the fuzz targets
+        run: cargo fmt --all -- --check
+        working-directory: fuzz
+
       - name: Clippy
         run: cargo clippy --release --all-targets -- -D warnings
 
@@ -39,8 +44,15 @@ jobs:
       # The reference vectors pin key generation, expansion, signing and verification against the
       # pqov reference implementation byte for byte. A failure here means this crate no longer
       # computes the same values as the reference.
-      - name: Test
+      - name: Test (release)
         run: cargo test --release
+
+      # A release-only test lane once hid a `usize` underflow in the triangle index: release wraps
+      # and happens to give the right answer, while every debug build panicked. The bug class is
+      # profile-specific, not platform-specific, so one OS covers it.
+      - name: Test (debug)
+        if: runner.os == 'Linux'
+        run: cargo test
 
       - name: Documentation
         run: cargo doc --no-deps --all-features
@@ -87,7 +99,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@1.85.0
+      - uses: dtolnay/rust-toolchain@1.89.0
 
       - uses: Swatinem/rust-cache@v2
 

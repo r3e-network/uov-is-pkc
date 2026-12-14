@@ -2,18 +2,19 @@
 //!
 //! Every entry point takes explicit buffer lengths and validates them before reading, so a caller
 //! that passes a short buffer gets `UOV_IS_PKC_INVALID_ARGUMENT` instead of an out-of-bounds read.
-//! No entry point lets a panic escape: an internal fault is reported as
-//! `UOV_IS_PKC_INTERNAL_ERROR`, never as an abort.
+//! Unwinding Rust panics are mapped to the internal error code. Key material is read in place from the caller's
+//! buffers; verification through this ABI allocates nothing.
 //!
 //! The header `include/uov_is_pkc.h` is the normative description of this interface.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use crate::keys::{keypair_from_seed, PublicKey, SecretKey, Signature};
+use crate::keys::keypair_from_seed;
 use crate::params::{
     PUBLIC_KEY_BYTES, SALT_BYTES, SECRET_KEY_BYTES, SIGNATURE_BYTES, SK_SEED_BYTES,
 };
-use crate::{sign, verify};
+use crate::sign::sign_wire;
+use crate::verify::verify_wire;
 
 /// The operation succeeded; for verification, the signature is valid.
 pub const UOV_IS_PKC_OK: i32 = 0;
@@ -26,31 +27,35 @@ pub const UOV_IS_PKC_SIGNING_FAILED: i32 = -3;
 /// An internal fault was caught; the operation did not run to completion.
 pub const UOV_IS_PKC_INTERNAL_ERROR: i32 = -4;
 
-/// Borrows `length` bytes at `pointer`, or `None` when the pointer is null and the length is not 0.
-///
+/// Check the address arithmetic required by slice::from_raw_parts. A C
+/// caller still has to supply a real allocation valid for the whole range.
+fn representable(ptr: *const u8, len: usize) -> bool {
+    len == 0
+        || (!ptr.is_null() && len <= isize::MAX as usize && ptr.addr().checked_add(len).is_some())
+}
+
+/// Validate a nonempty output range against all other arguments before
+/// any reference exists. Empty messages never overlap a writable buffer.
+fn valid_output(out: *mut u8, len: usize, others: &[(*const u8, usize)]) -> bool {
+    representable(out, len)
+        && others.iter().all(|&(p, n)| {
+            representable(p, n)
+                && (n == 0 || out.addr() + len <= p.addr() || p.addr() + n <= out.addr())
+        })
+}
+
 /// # Safety
 ///
-/// `pointer` must be valid for reads of `length` bytes, and the memory must outlive the borrow.
+/// A representable nonempty range must lie in a single live allocation
+/// initialized for reads and remain immutable throughout the borrow.
 unsafe fn borrow<'a>(pointer: *const u8, length: usize) -> Option<&'a [u8]> {
     if length == 0 {
         return Some(&[]);
     }
-    if pointer.is_null() {
+    if !representable(pointer, length) {
         return None;
     }
     Some(unsafe { std::slice::from_raw_parts(pointer, length) })
-}
-
-/// Borrows a writable buffer of exactly `length` bytes, or `None` when the pointer is null.
-///
-/// # Safety
-///
-/// `pointer` must be valid for writes of `length` bytes, and the memory must outlive the borrow.
-unsafe fn borrow_mut<'a>(pointer: *mut u8, length: usize) -> Option<&'a mut [u8]> {
-    if pointer.is_null() {
-        return None;
-    }
-    Some(unsafe { std::slice::from_raw_parts_mut(pointer, length) })
 }
 
 /// Runs `body`, converting a panic into `UOV_IS_PKC_INTERNAL_ERROR`.
@@ -95,7 +100,9 @@ pub extern "C" fn uov_is_pkc_salt_bytes() -> usize {
 ///
 /// # Safety
 ///
-/// Every non-null pointer must be valid for the length that accompanies it.
+/// Each nonempty, representable range must be valid for its declared
+/// length. Inputs must be initialized and immutable during the call.
+/// Outputs must be writable and inaccessible to other threads.
 #[no_mangle]
 pub unsafe extern "C" fn uov_is_pkc_keypair(
     public_key: *mut u8,
@@ -109,23 +116,25 @@ pub unsafe extern "C" fn uov_is_pkc_keypair(
         if public_key_len != PUBLIC_KEY_BYTES
             || secret_key_len != SECRET_KEY_BYTES
             || seed_len != SK_SEED_BYTES
+            || !valid_output(
+                public_key,
+                public_key_len,
+                &[(secret_key, secret_key_len), (seed, seed_len)],
+            )
+            || !valid_output(secret_key, secret_key_len, &[(seed, seed_len)])
         {
             return UOV_IS_PKC_INVALID_ARGUMENT;
         }
         let Some(seed) = (unsafe { borrow(seed, seed_len) }) else {
             return UOV_IS_PKC_INVALID_ARGUMENT;
         };
-        let Some(public_key) = (unsafe { borrow_mut(public_key, public_key_len) }) else {
-            return UOV_IS_PKC_INVALID_ARGUMENT;
-        };
-        let Some(secret_key) = (unsafe { borrow_mut(secret_key, secret_key_len) }) else {
-            return UOV_IS_PKC_INVALID_ARGUMENT;
-        };
-
         let seed: &[u8; SK_SEED_BYTES] = seed.try_into().expect("length checked above");
         let (pk, sk) = keypair_from_seed(seed);
-        public_key.copy_from_slice(pk.as_bytes());
-        secret_key.copy_from_slice(sk.as_bytes());
+        // Raw copies allow ordinary, uninitialized C output storage.
+        unsafe {
+            public_key.copy_from_nonoverlapping(pk.as_bytes().as_ptr(), PUBLIC_KEY_BYTES);
+            secret_key.copy_from_nonoverlapping(sk.as_bytes().as_ptr(), SECRET_KEY_BYTES);
+        }
         UOV_IS_PKC_OK
     })
 }
@@ -136,7 +145,9 @@ pub unsafe extern "C" fn uov_is_pkc_keypair(
 ///
 /// # Safety
 ///
-/// Every non-null pointer must be valid for the length that accompanies it.
+/// Each nonempty, representable range must be valid for its declared
+/// length. Inputs must be initialized and immutable during the call.
+/// Outputs must be writable and inaccessible to other threads.
 #[no_mangle]
 pub unsafe extern "C" fn uov_is_pkc_sign(
     signature: *mut u8,
@@ -152,6 +163,15 @@ pub unsafe extern "C" fn uov_is_pkc_sign(
         if signature_len != SIGNATURE_BYTES
             || secret_key_len != SECRET_KEY_BYTES
             || salt_len != SALT_BYTES
+            || !valid_output(
+                signature,
+                signature_len,
+                &[
+                    (message, message_len),
+                    (secret_key, secret_key_len),
+                    (salt, salt_len),
+                ],
+            )
         {
             return UOV_IS_PKC_INVALID_ARGUMENT;
         }
@@ -164,18 +184,14 @@ pub unsafe extern "C" fn uov_is_pkc_sign(
         let Some(salt) = (unsafe { borrow(salt, salt_len) }) else {
             return UOV_IS_PKC_INVALID_ARGUMENT;
         };
-        let Some(signature) = (unsafe { borrow_mut(signature, signature_len) }) else {
-            return UOV_IS_PKC_INVALID_ARGUMENT;
-        };
-
-        let Ok(secret_key) = SecretKey::from_bytes(secret_key.to_vec()) else {
-            return UOV_IS_PKC_INVALID_ARGUMENT;
-        };
         let salt: &[u8; SALT_BYTES] = salt.try_into().expect("length checked above");
 
-        match sign(&secret_key, message, salt) {
+        match sign_wire(secret_key, message, salt) {
             Ok(signed) => {
-                signature.copy_from_slice(signed.as_bytes());
+                // The validated destination is disjoint from the newly created signature.
+                unsafe {
+                    signature.copy_from_nonoverlapping(signed.as_bytes().as_ptr(), SIGNATURE_BYTES)
+                };
                 UOV_IS_PKC_OK
             }
             Err(_) => UOV_IS_PKC_SIGNING_FAILED,
@@ -190,7 +206,9 @@ pub unsafe extern "C" fn uov_is_pkc_sign(
 ///
 /// # Safety
 ///
-/// Every non-null pointer must be valid for the length that accompanies it.
+/// Each nonempty, representable range must be valid for its declared
+/// length. Inputs must be initialized and immutable during the call.
+/// Outputs must be writable and inaccessible to other threads.
 #[no_mangle]
 pub unsafe extern "C" fn uov_is_pkc_verify(
     message: *const u8,
@@ -214,14 +232,9 @@ pub unsafe extern "C" fn uov_is_pkc_verify(
             return UOV_IS_PKC_INVALID_ARGUMENT;
         };
 
-        let Ok(public_key) = PublicKey::from_bytes(public_key.to_vec()) else {
-            return UOV_IS_PKC_INVALID_ARGUMENT;
-        };
-        let Ok(signature) = Signature::from_bytes(signature.to_vec()) else {
-            return UOV_IS_PKC_INVALID_ARGUMENT;
-        };
-
-        if verify(&public_key, message, &signature) {
+        // The caller's buffers are read in place: no owned copy of the key is made, so there is
+        // nothing to allocate and, for the secret key, no second copy to wipe afterwards.
+        if verify_wire(public_key, message, signature) {
             UOV_IS_PKC_OK
         } else {
             UOV_IS_PKC_INVALID_SIGNATURE
@@ -232,6 +245,26 @@ pub unsafe extern "C" fn uov_is_pkc_verify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_ranges_must_fit_one_rust_slice() {
+        let mut bytes = [0u8; 4];
+        let p = bytes.as_mut_ptr();
+        assert!(!representable(p, usize::MAX));
+        assert!(!representable(p, isize::MAX as usize + 1));
+        assert!(!representable(
+            std::ptr::without_provenance(usize::MAX - 1),
+            2
+        ));
+        assert!(!valid_output(p, 2, &[(p, usize::MAX)]));
+        assert!(valid_output(p, 4, &[(p, 0)]));
+        assert!(representable(std::ptr::null(), 0));
+        assert!(!representable(std::ptr::null(), 1));
+        assert_eq!(
+            guarded(|| panic!("caught unwind")),
+            UOV_IS_PKC_INTERNAL_ERROR
+        );
+    }
 
     #[test]
     fn the_abi_reports_the_wire_sizes() {

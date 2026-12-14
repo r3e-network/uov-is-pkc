@@ -15,8 +15,9 @@
 //! | signature salt | 16 |
 //!
 //! The public key is *compressed*: it carries a 16-byte seed from which the vinegar parts of the
-//! public map are regenerated, which is what keeps it 66,576 bytes instead of 412,160. Verifying
-//! therefore begins by expanding the key.
+//! public map are regenerated, which is what keeps it 66,576 bytes instead of 412,160. Verification
+//! regenerates those parts from the seed as it goes, through a small window, so it does not need a
+//! 412,160-byte buffer.
 //!
 //! # Example
 //!
@@ -36,6 +37,14 @@
 //! Key generation is a pure function of the 32-byte seed, and signing is a pure function of the
 //! secret key, the message and the 16-byte salt. Neither reads a random source, so every vector in
 //! the test suite is reproducible.
+//!
+//! # Security posture
+//!
+//! Key generation and signing use arithmetic for secret multipliers on every
+//! backend. Verification can index tables using public data and compares the
+//! final digest with constant-time equality. The signing retry count depends
+//! on the sampled system. These design properties are not a timing proof.
+//! See VALIDATION.md for the checked contracts and limits.
 
 #![deny(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -55,4 +64,4 @@ pub use params::{
     PK_SEED_BYTES, PUBLIC_KEY_BYTES, SALT_BYTES, SECRET_KEY_BYTES, SIGNATURE_BYTES, SK_SEED_BYTES,
 };
 pub use sign::sign;
-pub use verify::verify;
+pub use verify::{verify, verify_expanded};

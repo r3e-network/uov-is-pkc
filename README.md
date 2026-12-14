@@ -20,9 +20,9 @@ independent implementation of that instance and its wire format.
 | expanded public key (internal) | 412,160 |
 
 The public key is *compressed*: it carries a 16-byte seed from which the vinegar parts of the public
-map are regenerated, which is what keeps it 66,576 bytes instead of 412,160. Verifying therefore
-begins by expanding the key, which the library does internally — a caller never handles the expanded
-form.
+map are regenerated, which is what keeps it 66,576 bytes instead of 412,160. Verification
+regenerates those parts from the seed as it goes, through a 16 KiB window, so it allocates nothing
+and a caller never handles the expanded form.
 
 A 96-byte signature is the point of the scheme. It is what makes UOV usable as a blockchain
 witness, where every byte of a signature is paid for and replicated.
@@ -45,12 +45,36 @@ secret key, the message and the 16-byte salt. Neither reads a random source, so 
 test suite is reproducible. **In production both the seed and the salt must come from a
 cryptographically secure random source**, and the salt must be freshly drawn for every signature.
 
+### Verifying many signatures under one key
+
+`verify` regenerates the vinegar parts of the public map from the seed on every call, and that
+regeneration is most of the cost. A verifier that checks a batch under the same key can expand once
+and reuse the result:
+
+```rust
+use uov_is_pkc::verify_expanded;
+
+let expanded = public_key.expand();
+for (message, signature) in batch {
+    if !verify_expanded(&expanded, message, signature) {
+        // reject
+    }
+}
+```
+
+`verify_expanded` takes the expanded bytes directly and answers `false` for a buffer of the wrong
+length rather than panicking, so it is safe to call on caller-supplied data. The two entry points
+compute the same function of the same key — one streams the expansion through a 16 KiB window, the
+other reads an expansion the caller already holds — and the test suite holds them to the same
+answer.
+
 ## Using it from C
 
 `include/uov_is_pkc.h` is the normative description of the interface. Every entry point takes
 explicit buffer lengths and validates them before dereferencing, so a caller that passes a short
 buffer gets `UOV_IS_PKC_INVALID_ARGUMENT` rather than an out-of-bounds access. No entry point lets a
-panic escape: an internal fault is reported as `UOV_IS_PKC_INTERNAL_ERROR`, never as an abort.
+panic escape: an internal fault is reported as `UOV_IS_PKC_INTERNAL_ERROR`, never as an abort. Key
+material is read in place from the caller's buffers, and verification allocates nothing.
 
 ```c
 #include "uov_is_pkc.h"
@@ -73,11 +97,71 @@ is always correct.
 ```sh
 cargo build --release
 cargo test --release
+cargo test          # debug: overflow and underflow trap here instead of wrapping
 ```
+
+The crate needs Rust 1.89 or later: the GFNI and AES intrinsics it uses were stabilised in that
+release. Nothing has to be enabled at build time; AVX2, GFNI and VAES are detected at run time and
+the crate falls back to table lookups and the portable AES implementation without them.
 
 The crate produces three artefacts: an `rlib` for Rust callers, a `cdylib` for dynamic linking, and a
 `staticlib` for embedding. On Linux that is `libuov_is_pkc.so` and `libuov_is_pkc.a`; on Windows,
 `uov_is_pkc.dll` and `uov_is_pkc.lib`.
+
+On Windows, build the DLL with an MSVC-hosted toolchain (`x86_64-pc-windows-msvc`). The
+`x86_64-pc-windows-gnullvm` target links the DLL against `libunwind.dll`, which is not on the
+default DLL search path of .NET or of Python loading a library by full path, so the library fails
+to load on a host without llvm-mingw installed. An MSVC-hosted build depends only on the Universal
+C Runtime and `VCRUNTIME140.dll`.
+
+## Performance
+
+Measured with `cargo run --release --example bench` on one x86-64 core (a Core Ultra 9 285K with
+AVX2, GFNI and VAES). Each figure is the fastest of several runs; the machine is shared, so a run
+that lands on a slower core reports more.
+
+| Operation | µs/op |
+|---|---:|
+| `keypair_from_seed` | 230 |
+| `PublicKey::expand` | 16.5 |
+| `publicmap::evaluate` | 6.5 |
+| `sign` | 19 |
+| `verify` (end to end) | 16 |
+| `verify_expanded` | 7.0 |
+
+Half of verification is regenerating the public map from the seed, so amortising the expansion across
+a batch is a 2.3× win. Four things carry the rest:
+
+- **No heap on the verification path.** The expanded map is 412,160 bytes, and a verifier that
+  allocated it on every call would hand the block back to the allocator afterwards. When the next
+  call could not reuse the same block — which is the normal condition inside a node, where other
+  allocations fall between two verifications — the allocator returned the pages to the operating
+  system and had to commit them again, and on Windows that round trip cost up to three times the
+  arithmetic of the whole verification. `verify` now runs the expansion through a fixed 16 KiB stack
+  window and consumes each window's coefficients before generating the next, so it is also faster
+  than before in the best case. `tests/allocations.rs` installs a counting allocator and asserts
+  that neither `verify` nor `uov_is_pkc_verify` allocates.
+- **GFNI multiplication.** Multiplying a packed vector by a scalar is a GF(2)-linear map on each
+  byte, so on a processor with GFNI it is one `gf2p8affine` per 32 bytes, or `gf2p8mul` and two
+  affines for a short vector. No table is indexed by the scalar. The kernels are leaf functions that
+  index raw pointers, which matters on Windows x64: a non-leaf function that touches a 256-bit
+  register saves xmm6 to xmm15, and that prologue costs more than a 32-byte product.
+- **Prepared scalars and register accumulators.** Key generation multiplies by the 6,144 elements of
+  the oil space between 64 and 96 times each, so each is prepared once as an 8x8 bit matrix
+  (`gf16::Scalars`) and a product is then one broadcast, one affine and one XOR. A run keeps eight
+  targets in registers for all of its terms. The three products run in place, in the secret and
+  public key buffers, so no buffer the size of a key is allocated and wiped; wiping the two
+  temporaries the previous version used was about a fifth of the key generation.
+- **One run for the public map.** Evaluation is `y = Σ (w_a·w_b)·coeff`. The 12,880 monomial values
+  are computed first, one scaled copy per row of the map, and every coefficient vector is then
+  multiplied by its value in a single pass (`gf16::madd_run_public`) that keeps eight partial sums
+  in registers and reads the matrix of each value from a table of sixteen — public data only.
+  This replaced a grouping by value that took twice as long. Without GFNI the run groups the
+  vectors by value instead, as the `pqov` reference does.
+- **One AES dispatch per window.** Expansion is AES-128-CTR over 21,600 blocks. Each 16 KiB window
+  is handed to the `ctr` crate whole, which gives one backend dispatch per window instead of a
+  dispatch per chunk; on a processor with VAES the keystream is eight AES rounds per instruction.
+  Byte-identical output on every path.
 
 ## Correctness
 
@@ -98,26 +182,98 @@ reference driver, which is how the per-transform agreement was established:
 cargo run --release --example crosscheck -- <dumpDir>
 ```
 
+### Algebraic verification
+
+Agreeing with a reference on a handful of vectors shows the two implementations compute the same
+thing; it does not show *why*. `tests/algebra.rs` re-derives the scheme from scratch, with its own
+GF(16) (carry-less shift-and-add and long division, not a closed form), its own nibble packing, its
+own triangular indexing and naive matrix products, so a shared misunderstanding cannot reproduce
+itself on both sides:
+
+- the field axioms, exhaustively — all 256 products, all 4,096 associativity triples, distributivity,
+  every inverse, and that the modulus is primitive;
+- the triangular index against a sum of row lengths, for eight triangle sizes;
+- `S = P2 + (P1 + P1ᵀ)·O`;
+- `P3 = symmetrise-upper(Oᵀ·(P1·O + P2))`, using the **intermediate** `S` — the order matters, and
+  getting it wrong leaves oil-oil terms that do not cancel;
+- the UOV identity `P(v + O·o, o) = vᵀP1v + vᵀS o`, which is what makes signing possible at all;
+- that a signature is a preimage of the message hash under the public map.
+
+The solver is checked separately against a textbook Gauss-Jordan oracle with a searched pivot: zero
+residual on every solved system, pivot folding exercised at all 63 positions, and rank-deficient
+systems reported as singular.
+
+### Property sweep and fuzzing
+
+`tests/properties.rs` is a deterministic, stable-toolchain sweep over the same input spaces a fuzzer
+would explore: attacker-chosen vector lengths, every wire length around the exact size, message
+lengths from 0 to 2 KiB, every single-bit flip in a 96-byte signature, and the C ABI under corrupted
+lengths and null pointers. It also checks that the public map is a homogeneous quadratic form via its
+polar form, and that any signature which verifies is the canonical one for its salt — a second
+verifying signature would be a second preimage of the public map.
+
+[`fuzz/`](fuzz) runs the same properties under coverage-guided mutation and AddressSanitizer. It is
+run on demand rather than in CI; see [`fuzz/README.md`](fuzz/README.md).
+
+## Security posture
+
+- **No secret-dependent branches or addresses.** Every accumulation in signing and key generation
+  runs for every index, including the ones whose scalar is zero. On a processor with GFNI the scalar
+  is an operand of the arithmetic and no table is read at an address it selects. The Gaussian
+  elimination finds its pivot by conditionally folding rows rather than by searching, and
+  accumulates the singularity flag instead of testing it.
+- **Constant-time comparison.** The final check against the message hash uses
+  `subtle::ConstantTimeEq`, so a verifier leaks nothing about the expected value.
+- **Secret hygiene.** `SecretKey` is `Zeroize` + `ZeroizeOnDrop`. Key generation builds the central
+  map and the derived `S` in the secret key itself and `P3` in the public key, so no copy of either
+  exists to leak; the SHAKE output, the unpacked oil space and its prepared matrices are wiped when
+  the function returns (`gf16::Scalars` wipes itself on drop). Signing clears the vinegar sample,
+  the oil solution, the linear system and the folded vinegar on every exit path, including the
+  failure path. The library cannot clear a caller's buffers.
+- **A fail-closed boundary.** Every C entry point validates its declared lengths before dereferencing
+  anything, and wraps its body so an internal fault is reported as `UOV_IS_PKC_INTERNAL_ERROR` rather
+  than escaping as a panic. `verify_expanded` answers `false` on a wrong-length buffer.
+- **Length contracts.** `gf16::madd` and `gf16::add` assert equal lengths. Zipping would silently
+  process only the common prefix, turning a layout mistake into a wrong answer instead of a failure.
+
+Two observables remain, both inherent to the scheme and shared with the reference implementation:
+
+1. **The number of vinegar attempts.** A singular oil system advances the counter, so the attempt
+   count depends on secret data. The reference marks its success flag defined for Valgrind for the
+   same reason.
+2. **The multiplication-table row, without GFNI.** On a processor without GFNI the products run
+   through `MUL_TABLE[scalar]`, which is selected by a secret scalar. The table is 4 KiB — 64 cache
+   lines — and is fully resident in L1 during a signature, so this is a microarchitectural
+   consideration rather than a practical leak, but it is not a formal constant-time guarantee. The
+   `pqov` reference uses the same table with the same property. On a processor with GFNI this
+   path is not taken; the only table indexed by a value there is the one `madd_run_public` reads,
+   and it is only ever given public values.
+
+This crate has not been independently audited. The checks above are what it can claim for itself.
+
 ## Implementation notes
 
 - **Field.** GF(16) = GF(2)[x]/(x⁴ + x + 1). A vector of `2k` elements occupies `k` bytes: element
   `i` lives in byte `i >> 1`, in the low nibble when `i` is even and in the high nibble when `i` is
-  odd. Vector operations are table lookups over whole bytes, so no architecture-specific code is
-  needed and there is nothing to dispatch at run time.
+  odd. Vector operations are table lookups over whole bytes on every processor, and on x86-64
+  processors with AVX2 and GFNI one `gf2p8affine` per 32 bytes instead; which one runs is decided
+  once per call by a cached processor-feature check, in `src/gf16.rs`.
 - **Constants.** `src/params.rs` holds every size and the triangular-index function, so the wire
   format is stated in exactly one place.
 - **Key generation.** The oil space and the public-key seed are squeezed from SHAKE-256 over the
   secret seed; the central map is the AES-128-CTR keystream of the public-key seed; the oil-oil
   block is derived from the oil space and the central map. A key pair is therefore reproducible from
-  its 32-byte seed alone.
+  its 32-byte seed alone. `S = P2 + P1·O + P1ᵀ·O`, and `P3` is read off `S` after the first of
+  those two products only, as `upper(O·S + (O·S)ᵀ)`.
 - **Signing.** Vinegar values are drawn from SHAKE-256 over the message, the salt, the secret seed
   and an attempt counter. The resulting oil system is solved by Gaussian elimination; a singular
   system simply advances the counter, up to 256 attempts.
 - **Verification.** The public map is evaluated over the whole signature and compared against the
-  message hash in constant time, so a verifier leaks nothing about the expected value.
-- **Secret material.** `SecretKey` is `Zeroize` + `ZeroizeOnDrop`, and the library clears its own
-  working copies before returning. It cannot clear a caller's buffers, so a caller holding a secret
-  key is responsible for clearing it.
+  message hash. `publicmap::evaluate` is a low-level primitive with a fixed-size contract and panics
+  on a wrong-length input; `verify_expanded` is the entry point that validates caller-supplied bytes.
+- **Dependencies.** `aes` + `ctr` for the keystream, `sha3` for SHAKE-256, `subtle` for the
+  constant-time comparison, `zeroize` for wiping. AES-NI is detected at run time by the `aes` crate;
+  VAES and GFNI are detected at run time by this crate, and every kernel has a portable fallback.
 
 ## Attribution
 

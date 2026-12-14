@@ -1,0 +1,57 @@
+[package]
+name = "uov-is-pkc-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+
+[dependencies.uov-is-pkc]
+path = ".."
+
+# The fuzz crate is its own workspace so `cargo test` at the root never builds it: it needs nightly
+# and the sanitizer runtime, which the stable test and clippy lanes must not require.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "verify_wire"
+path = "fuzz_targets/verify_wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sign_verify_roundtrip"
+path = "fuzz_targets/sign_verify_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ffi_boundary"
+path = "fuzz_targets/ffi_boundary.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gf16_vectors"
+path = "fuzz_targets/gf16_vectors.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gf16_solve"
+path = "fuzz_targets/gf16_solve.rs"
+test = false
+doc = false
+bench = false

@@ -6,6 +6,10 @@
 abi_smoke
 abi_smoke.exe
 
+# Python bytecode from the verification scripts
+__pycache__/
+*.pyc
+
 # Editors and operating systems
 .idea/
 .vscode/
