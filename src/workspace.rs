@@ -36,3 +36,30 @@ impl<const N: usize> Drop for Wiped<N> {
         self.0.as_mut_slice().zeroize();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::ManuallyDrop;
+    use std::ptr;
+
+    #[test]
+    fn new_is_zeroed_and_exposes_mutable_bytes() {
+        let mut workspace = Wiped::<16>::new();
+        assert_eq!(&workspace[..], &[0u8; 16]);
+        workspace.copy_from_slice(&[0x5a; 16]);
+        assert_eq!(&workspace[..], &[0x5a; 16]);
+    }
+
+    #[test]
+    fn drop_zeroizes_the_workspace() {
+        let mut workspace = Box::new(ManuallyDrop::new(Wiped::<32>::new()));
+        workspace.copy_from_slice(&[0xa5; 32]);
+        let pointer: *mut Wiped<32> = &mut **workspace;
+        // SAFETY: the box keeps the allocation live, the value is dropped exactly once, and only
+        // the initialized bytes left by the wipe are read before the box frees the allocation.
+        unsafe { ptr::drop_in_place(pointer) };
+        let bytes = unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), 32) };
+        assert!(bytes.iter().all(|&byte| byte == 0));
+    }
+}

@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-15
+
+### Added
+
+- Unit tests for the wiping workspace: zero initialization, mutable access, and
+  zeroization on drop, with the drop test checked under Miri.
+- Unit tests for redacted `Debug` formatting of keys and signatures,
+  `SecretKey::zeroize`, and `Error` messages.
+
+### Notes
+
+- No library API, cryptographic behaviour, or wire-format changes.
+
 ## [0.1.1] - 2026-12-15
 
 ### Changed

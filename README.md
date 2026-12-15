@@ -286,6 +286,10 @@ coverage-guided mutation and AddressSanitizer. It is run on demand rather than i
 - **Length contracts.** `gf16::madd` and `gf16::add` assert equal lengths. Zipping would silently
   process only the common prefix, turning a layout mistake into a wrong answer instead of a failure.
 
+The unit tests in `src/workspace.rs` check that the wiping workspace starts zeroed and is cleared on
+drop (also checked under Miri); the tests in `src/keys.rs` check that `Debug` reports only wire
+lengths, that `SecretKey::zeroize` clears the key, and that `Error` messages report both lengths.
+
 The signing retry count is an observable shared with the reference implementation: a singular oil
 system advances the counter, so the attempt count depends on secret data, and the reference marks
 its success flag defined for Valgrind for the same reason. No table is indexed by a secret scalar

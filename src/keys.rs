@@ -389,4 +389,49 @@ mod tests {
         assert!(SecretKey::from_bytes(vec![0u8; SECRET_KEY_BYTES]).is_ok());
         assert!(Signature::from_bytes(vec![0u8; SIGNATURE_BYTES + 1]).is_err());
     }
+
+    #[test]
+    fn debug_formats_report_lengths_without_key_or_signature_bytes() {
+        let public_key = PublicKey::from_bytes(vec![0xabu8; PUBLIC_KEY_BYTES]).unwrap();
+        let secret_key = SecretKey::from_bytes(vec![0xcdu8; SECRET_KEY_BYTES]).unwrap();
+        let signature = Signature::from_bytes(vec![0xefu8; SIGNATURE_BYTES]).unwrap();
+
+        assert_eq!(
+            format!("{public_key:?}"),
+            format!("PublicKey {{ bytes: {PUBLIC_KEY_BYTES} }}")
+        );
+        assert_eq!(
+            format!("{secret_key:?}"),
+            format!("SecretKey {{ bytes: {SECRET_KEY_BYTES} }}")
+        );
+        assert_eq!(
+            format!("{signature:?}"),
+            format!("Signature {{ bytes: {SIGNATURE_BYTES} }}")
+        );
+    }
+
+    #[test]
+    fn zeroizing_a_secret_key_clears_it() {
+        let (_, mut secret_key) = keypair_from_seed(&[0x42u8; SK_SEED_BYTES]);
+        assert!(!secret_key.as_bytes().is_empty());
+        secret_key.zeroize();
+        // `Vec<u8>` implements `Zeroize` by wiping the allocation and then clearing the vector.
+        assert!(secret_key.as_bytes().is_empty());
+    }
+
+    #[test]
+    fn error_messages_name_the_expected_and_actual_lengths() {
+        assert_eq!(
+            Error::InvalidLength {
+                expected: 96,
+                actual: 95
+            }
+            .to_string(),
+            "expected 96 bytes, got 95"
+        );
+        assert_eq!(
+            Error::SigningFailed.to_string(),
+            format!("no invertible oil system in {MAX_VINEGAR_ATTEMPTS} attempts")
+        );
+    }
 }
