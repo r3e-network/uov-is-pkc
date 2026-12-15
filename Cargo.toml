@@ -1,15 +1,18 @@
 [package]
 name = "uov-is-pkc"
-version = "0.1.0"
-edition = "2021"
+version = "0.1.1"
+edition = "2024"
 rust-version = "1.89"
+authors = ["r3e-network"]
 description = "UOV-Is-pkc (OV(16,160,64)-pkc) post-quantum signature scheme: key generation, signing and verification, with a C ABI for foreign callers"
-license = "MIT"
-repository = "https://github.com/r3e-network/uov-is-pkc"
 documentation = "https://docs.rs/uov-is-pkc"
 readme = "README.md"
+repository = "https://github.com/r3e-network/uov-is-pkc"
+license = "MIT"
 keywords = ["cryptography", "post-quantum", "uov", "signature", "pqc"]
 categories = ["cryptography"]
+# Keep repository-only automation and the fuzzing sub-workspace out of the published package.
+exclude = ["/.github", "/fuzz"]
 
 [lib]
 name = "uov_is_pkc"
@@ -34,3 +37,6 @@ sha2 = "0.10"
 opt-level = 3
 lto = true
 codegen-units = 1
+
+[package.metadata.docs.rs]
+all-features = true

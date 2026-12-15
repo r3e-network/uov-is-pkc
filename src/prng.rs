@@ -14,8 +14,8 @@
 //! suite holds both to the same bytes. The VAES path can also multiply each 32-byte coefficient
 //! vector into a public-map accumulator as it is encrypted, without staging it in memory.
 
-use aes::cipher::{generic_array::GenericArray, KeyIvInit, StreamCipher};
 use aes::Aes128;
+use aes::cipher::{KeyIvInit, StreamCipher, generic_array::GenericArray};
 use ctr::Ctr128BE;
 
 use crate::params::PK_SEED_BYTES;

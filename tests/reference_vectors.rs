@@ -10,7 +10,7 @@
 //! readable while still failing on a single flipped bit anywhere in 348,704 bytes.
 
 use sha2::{Digest, Sha256};
-use uov_is_pkc::keys::{expand_public_key, keypair_from_seed, PublicKey, SecretKey, Signature};
+use uov_is_pkc::keys::{PublicKey, SecretKey, Signature, expand_public_key, keypair_from_seed};
 use uov_is_pkc::params::{SALT_BYTES, SK_SEED_BYTES};
 use uov_is_pkc::{sign, verify};
 
@@ -34,8 +34,7 @@ const VECTORS: [Vector; 2] = [
         salt: "000102030405060708090a0b0c0d0e0f",
         public_key_sha256: "b003777c2f94e72400a6e92d3d05cbd46142f2e73935b888353124e716a6fc9d",
         secret_key_sha256: "58b9e14df549342318899fff1ab518c2fb9e8ba4aeeeaff7681d26e270569fc0",
-        expanded_public_key_sha256:
-            "2c0a6cb6e447d77be871a6fdf6b228a9c5b05543a1c3d072b960759ea037c573",
+        expanded_public_key_sha256: "2c0a6cb6e447d77be871a6fdf6b228a9c5b05543a1c3d072b960759ea037c573",
         signature: "e9b45f1954189e1c5d7d8083181e1f9207f0f260b0643e9ca4c3d595be7b08d0\
                     866c9eec9448fd0307a1f5fed01d0540a05608be107aab82de709166fe967e9\
                     0dc89eef1f781b8523992479495f9a9aa000102030405060708090a0b0c0d0e0f",
@@ -47,8 +46,7 @@ const VECTORS: [Vector; 2] = [
         salt: "0f0e0d0c0b0a09080706050403020100",
         public_key_sha256: "4c7ece071ef9e87983ad3433a0b56fb96dca542c85299d30e1790895bf3d1966",
         secret_key_sha256: "77c2e890b1ec88e4a80cb1017931cf5f4bcfed9debc1ffce16c38ca6268117d9",
-        expanded_public_key_sha256:
-            "d62ace05ec1f06e5516502c1d68f8f49d0172288d60ccbc7479a8816ec25291a",
+        expanded_public_key_sha256: "d62ace05ec1f06e5516502c1d68f8f49d0172288d60ccbc7479a8816ec25291a",
         signature: "ab8eb15b08750593364189750e5f26e95bb0de909213dbe94abd2b106ccdbb2\
                     441326416b499915b4ea0dfcc5f0704cb2ca0851aa8e5185b78f668724b3f164b\
                     09d2507bae655aab743ccea044b77ea40f0e0d0c0b0a09080706050403020100",

@@ -4,9 +4,9 @@
 use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
-use uov_is_pkc::ffi::{uov_is_pkc_verify, UOV_IS_PKC_INVALID_SIGNATURE, UOV_IS_PKC_OK};
+use uov_is_pkc::ffi::{UOV_IS_PKC_INVALID_SIGNATURE, UOV_IS_PKC_OK, uov_is_pkc_verify};
 use uov_is_pkc::params::*;
-use uov_is_pkc::{hash, publicmap, sign, verify, verify_expanded, PublicKey, Signature};
+use uov_is_pkc::{PublicKey, Signature, hash, publicmap, sign, verify, verify_expanded};
 
 static SAMPLE: OnceLock<(PublicKey, Signature)> = OnceLock::new();
 const MESSAGE: [u8; 32] = [0x37; 32];

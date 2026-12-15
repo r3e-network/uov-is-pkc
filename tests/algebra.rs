@@ -19,7 +19,7 @@
 
 use uov_is_pkc::keys::{expand_public_key, keypair_from_seed};
 use uov_is_pkc::params::*;
-use uov_is_pkc::{publicmap, SALT_BYTES, SK_SEED_BYTES};
+use uov_is_pkc::{SALT_BYTES, SK_SEED_BYTES, publicmap};
 
 // ---------------------------------------------------------------------------------------------
 // An independent GF(16): polynomials over GF(2) reduced by long division, not by a closed form.

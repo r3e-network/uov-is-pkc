@@ -7,7 +7,7 @@
 //!
 //! The header `include/uov_is_pkc.h` is the normative description of this interface.
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::keys::keypair_from_seed;
 use crate::params::{
@@ -64,31 +64,31 @@ fn guarded(body: impl FnOnce() -> i32) -> i32 {
 }
 
 /// The wire size of a compressed public key, 66,576 bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn uov_is_pkc_public_key_bytes() -> usize {
     PUBLIC_KEY_BYTES
 }
 
 /// The wire size of a secret key, 348,704 bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn uov_is_pkc_secret_key_bytes() -> usize {
     SECRET_KEY_BYTES
 }
 
 /// The wire size of a signature, 96 bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn uov_is_pkc_signature_bytes() -> usize {
     SIGNATURE_BYTES
 }
 
 /// The size of the seed a key pair is generated from, 32 bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn uov_is_pkc_seed_bytes() -> usize {
     SK_SEED_BYTES
 }
 
 /// The size of a signature salt, 16 bytes.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn uov_is_pkc_salt_bytes() -> usize {
     SALT_BYTES
 }
@@ -103,7 +103,7 @@ pub extern "C" fn uov_is_pkc_salt_bytes() -> usize {
 /// Each nonempty, representable range must be valid for its declared
 /// length. Inputs must be initialized and immutable during the call.
 /// Outputs must be writable and inaccessible to other threads.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn uov_is_pkc_keypair(
     public_key: *mut u8,
     public_key_len: usize,
@@ -148,7 +148,7 @@ pub unsafe extern "C" fn uov_is_pkc_keypair(
 /// Each nonempty, representable range must be valid for its declared
 /// length. Inputs must be initialized and immutable during the call.
 /// Outputs must be writable and inaccessible to other threads.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn uov_is_pkc_sign(
     signature: *mut u8,
     signature_len: usize,
@@ -209,7 +209,7 @@ pub unsafe extern "C" fn uov_is_pkc_sign(
 /// Each nonempty, representable range must be valid for its declared
 /// length. Inputs must be initialized and immutable during the call.
 /// Outputs must be writable and inaccessible to other threads.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn uov_is_pkc_verify(
     message: *const u8,
     message_len: usize,

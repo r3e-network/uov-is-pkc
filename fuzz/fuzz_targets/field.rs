@@ -19,9 +19,5 @@ pub fn field_mul(a: u8, b: u8) -> u8 {
 /// Element `i` of a packed vector, read without using `gf16::get`.
 pub fn nibble(vector: &[u8], i: usize) -> u8 {
     let byte = vector[i / 2];
-    if i % 2 == 0 {
-        byte & 0x0f
-    } else {
-        byte >> 4
-    }
+    if i % 2 == 0 { byte & 0x0f } else { byte >> 4 }
 }

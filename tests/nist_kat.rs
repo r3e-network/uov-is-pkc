@@ -12,7 +12,7 @@
 //! SHA-256, matching the large-artefact convention of `reference_vectors.rs`.
 
 use sha2::{Digest, Sha256};
-use uov_is_pkc::keys::{expand_public_key, PublicKey, SecretKey, Signature};
+use uov_is_pkc::keys::{PublicKey, SecretKey, Signature, expand_public_key};
 use uov_is_pkc::params::{SALT_BYTES, SK_SEED_BYTES};
 use uov_is_pkc::{keypair_from_seed, sign, verify, verify_expanded};
 

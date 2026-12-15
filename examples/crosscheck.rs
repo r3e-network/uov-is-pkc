@@ -10,7 +10,7 @@
 use std::fs;
 use std::path::Path;
 
-use uov_is_pkc::keys::{keypair_from_seed, PublicKey, SecretKey, Signature};
+use uov_is_pkc::keys::{PublicKey, SecretKey, Signature, keypair_from_seed};
 use uov_is_pkc::params::{
     O, P1_BYTES, P2_BYTES, PK_SEED_BYTES, PUBLIC_KEY_BYTES, SALT_BYTES, SECRET_KEY_BYTES,
     SIGNATURE_BYTES, SK_SEED_BYTES, V_BYTE,

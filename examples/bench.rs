@@ -9,7 +9,7 @@ use std::time::Instant;
 use uov_is_pkc::keys::keypair_from_seed;
 use uov_is_pkc::params::{EXPANDED_PUBLIC_KEY_BYTES, N_BYTE, SK_SEED_BYTES};
 use uov_is_pkc::publicmap;
-use uov_is_pkc::{sign, verify, verify_expanded, SALT_BYTES};
+use uov_is_pkc::{SALT_BYTES, sign, verify, verify_expanded};
 
 /// Runs `body` `rounds` times, `reps` repetitions per round, and returns the median round time.
 fn measure(rounds: usize, reps: usize, mut body: impl FnMut()) -> f64 {

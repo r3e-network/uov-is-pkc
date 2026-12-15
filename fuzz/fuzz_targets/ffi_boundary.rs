@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use libfuzzer_sys::fuzz_target;
 use uov_is_pkc::ffi::*;
 use uov_is_pkc::params::*;
-use uov_is_pkc::{keypair_from_seed, sign, PublicKey, SecretKey, Signature};
+use uov_is_pkc::{PublicKey, SecretKey, Signature, keypair_from_seed, sign};
 
 static KEY: OnceLock<(PublicKey, SecretKey)> = OnceLock::new();
 

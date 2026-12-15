@@ -98,11 +98,7 @@ pub const fn packed_mul(byte: u8, scalar: u8) -> u8 {
 #[inline]
 pub fn get(vector: &[u8], i: usize) -> u8 {
     let byte = vector[i >> 1];
-    if i & 1 == 1 {
-        byte >> 4
-    } else {
-        byte & 0x0f
-    }
+    if i & 1 == 1 { byte >> 4 } else { byte & 0x0f }
 }
 
 /// Sets element `i` of a packed GF(16) vector.

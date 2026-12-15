@@ -44,7 +44,8 @@
 //! backend. Verification can index tables using public data and compares the
 //! final digest with constant-time equality. The signing retry count depends
 //! on the sampled system. These design properties are not a timing proof.
-//! See VALIDATION.md for the checked contracts and limits.
+//! See [VALIDATION.md](https://github.com/r3e-network/uov-is-pkc/blob/main/VALIDATION.md) for the
+//! checked contracts and limits.
 
 #![deny(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -60,7 +61,7 @@ pub mod sign;
 pub mod verify;
 mod workspace;
 
-pub use keys::{keypair_from_seed, Error, PublicKey, SecretKey, Signature};
+pub use keys::{Error, PublicKey, SecretKey, Signature, keypair_from_seed};
 pub use params::{
     PK_SEED_BYTES, PUBLIC_KEY_BYTES, SALT_BYTES, SECRET_KEY_BYTES, SIGNATURE_BYTES, SK_SEED_BYTES,
 };

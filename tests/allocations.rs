@@ -15,8 +15,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use uov_is_pkc::ffi::{uov_is_pkc_verify, UOV_IS_PKC_INVALID_SIGNATURE, UOV_IS_PKC_OK};
-use uov_is_pkc::{keypair_from_seed, sign, verify, PublicKey, SALT_BYTES, SK_SEED_BYTES};
+use uov_is_pkc::ffi::{UOV_IS_PKC_INVALID_SIGNATURE, UOV_IS_PKC_OK, uov_is_pkc_verify};
+use uov_is_pkc::{PublicKey, SALT_BYTES, SK_SEED_BYTES, keypair_from_seed, sign, verify};
 
 /// The system allocator, counting every allocation made on any thread.
 struct Counting;

@@ -4,8 +4,8 @@
 //! against is 32 bytes (`_PUB_M_BYTE`), and the vinegar sample of one signing attempt is 48 bytes
 //! (`_V_BYTE`). The truncation is what the reference implementation does, so it is not a choice here.
 
-use sha3::digest::{ExtendableOutput, Update, XofReader};
 use sha3::Shake256;
+use sha3::digest::{ExtendableOutput, Update, XofReader};
 
 /// A SHAKE-256 state with `parts` absorbed, in order.
 pub fn absorb(parts: &[&[u8]]) -> Shake256 {

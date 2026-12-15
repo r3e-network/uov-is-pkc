@@ -1,5 +1,11 @@
 # uov-is-pkc
 
+[![crates.io](https://img.shields.io/crates/v/uov-is-pkc.svg)](https://crates.io/crates/uov-is-pkc)
+[![docs.rs](https://docs.rs/uov-is-pkc/badge.svg)](https://docs.rs/uov-is-pkc)
+[![CI](https://github.com/r3e-network/uov-is-pkc/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/r3e-network/uov-is-pkc/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/r3e-network/uov-is-pkc/blob/main/LICENSE)
+[![MSRV](https://img.shields.io/badge/MSRV-1.89-blue.svg)](https://github.com/r3e-network/uov-is-pkc/blob/main/Cargo.toml)
+
 `UOV-Is-pkc` — the `OV(16,160,64)-pkc` instance of the **Unbalanced Oil and Vinegar** post-quantum
 signature scheme — implemented in Rust, with a C ABI for foreign callers.
 
@@ -26,6 +32,21 @@ and a caller never handles the expanded form.
 
 A 96-byte signature is the point of the scheme. It is what makes UOV usable as a blockchain
 witness, where every byte of a signature is paid for and replicated.
+
+## Installation
+
+```sh
+cargo add uov-is-pkc
+```
+
+Or add it to `Cargo.toml` directly:
+
+```toml
+[dependencies]
+uov-is-pkc = "0.1"
+```
+
+The API reference is on [docs.rs](https://docs.rs/uov-is-pkc).
 
 ## Using it from Rust
 
@@ -103,11 +124,11 @@ cargo test --release
 cargo test          # debug: overflow and underflow trap here instead of wrapping
 ```
 
-The crate needs Rust 1.89 or later: the GFNI and AES intrinsics it uses were stabilised in that
-release. Nothing has to be enabled at build time; AVX2, GFNI, VAES and PCLMULQDQ are detected
-independently at run time, and each kernel has a fallback when its feature set is absent: GF(16)
-multiplication falls back to branch-free portable arithmetic and the keystream falls back to the
-portable AES implementation.
+The crate uses the Rust 2024 edition and needs Rust 1.89 or later: the GFNI and AES intrinsics
+it uses were stabilised in that release. Nothing has to be enabled at build time; AVX2, GFNI,
+VAES and PCLMULQDQ are detected independently at run time, and each kernel has a fallback when
+its feature set is absent: GF(16) multiplication falls back to branch-free portable arithmetic
+and the keystream falls back to the portable AES implementation.
 
 The crate produces three artefacts: an `rlib` for Rust callers, a `cdylib` for dynamic linking, and a
 `staticlib` for embedding. On Linux the dynamic and static libraries are `libuov_is_pkc.so` and
@@ -238,8 +259,9 @@ lengths and null pointers. It also checks that the public map is a homogeneous q
 polar form, and that any signature which verifies is the canonical one for its salt — a second
 verifying signature would be a second preimage of the public map.
 
-[`fuzz/`](fuzz) runs the same properties under coverage-guided mutation and AddressSanitizer. It is
-run on demand rather than in CI; see [`fuzz/README.md`](fuzz/README.md).
+[`fuzz/`](https://github.com/r3e-network/uov-is-pkc/tree/main/fuzz) runs the same properties under
+coverage-guided mutation and AddressSanitizer. It is run on demand rather than in CI; see
+[`fuzz/README.md`](https://github.com/r3e-network/uov-is-pkc/blob/main/fuzz/README.md).
 
 ## Security posture
 
@@ -273,7 +295,10 @@ signing or key-generation path. The only value-indexed table in the crate is the
 `madd_run_public` reads for verification, and it is only ever given public values.
 
 These are implementation properties, not a formal machine-level timing proof, and the crate has
-not been independently audited.
+not been independently audited. The checked contracts and limits are recorded in
+[VALIDATION.md](https://github.com/r3e-network/uov-is-pkc/blob/main/VALIDATION.md); report security
+issues privately as described in
+[SECURITY.md](https://github.com/r3e-network/uov-is-pkc/blob/main/SECURITY.md).
 
 ## Implementation notes
 
@@ -306,4 +331,5 @@ not been independently audited.
 The parameter set, wire format and algorithmic structure follow the `pqov` reference implementation
 (<https://github.com/pqov/pqov>), which is published under CC0 OR Apache-2.0. This crate is an
 independent implementation of that specification and is released under the MIT licence; see
-[LICENSE](LICENSE).
+[LICENSE](https://github.com/r3e-network/uov-is-pkc/blob/main/LICENSE). Release notes are in
+[CHANGELOG.md](https://github.com/r3e-network/uov-is-pkc/blob/main/CHANGELOG.md).
