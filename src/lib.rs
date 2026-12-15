@@ -58,6 +58,7 @@ pub mod prng;
 pub mod publicmap;
 pub mod sign;
 pub mod verify;
+mod workspace;
 
 pub use keys::{keypair_from_seed, Error, PublicKey, SecretKey, Signature};
 pub use params::{

@@ -50,6 +50,34 @@ add the directory first:
 python -c "import os, runpy, sys; os.add_dll_directory(r'C:\toolchain\bin'); sys.argv=['check.py', '--library', 'target/release/uov_is_pkc.dll', '--pinned']; runpy.run_path('interop/check.py', run_name='__main__')"
 ```
 
+### Standard NIST KAT vectors
+
+`interop/nist_kat.py` checks the 100 cases of the standard NIST round 3 KAT file
+`PQCsignKAT_348704.rsp` through the C ABI. Generate that file with the official
+`Reference_Implementation/nistkat/PQCgenKAT_sign.c` and `rng.c` from the checked
+`UOV-R3.zip`, adding `-D_NIST_KAT_` and `PROJ=Is_pkc` (the result is headed
+`# OV(16,160,64)-pkc` and has SHA-256
+`5a8219aaed55759825e86b78991fcb25d09985aaa9ffbb0001b2e6e0c9c5a944`).
+
+```sh
+python3 -B interop/nist_kat.py --library target/release/libuov_is_pkc.so --rsp /path/PQCsignKAT_348704.rsp
+```
+
+On Windows with a `gnullvm` DLL add `--dll-dir C:\toolchain\bin` where the
+`libunwind.dll` dependency lives. For every case the script checks `keypair`
+from `sk[..32]` byte-for-byte, `verify` of the KAT signature, byte-for-byte
+re-signing with the KAT salt, and rejection of one-bit message and signature
+tampering. The ordinary test suite pins the first four KAT cases in
+`tests/nist_kat.rs`.
+
+### Random differential cases
+
+`--random COUNT` adds `COUNT` deterministic pseudo-random cases on top of the fixed suite. Seeds, salts, message lengths and message bytes are derived from SHAKE-256 under a fixed test domain, including a large message every fifty cases. For every case both implementations must produce byte-identical public keys, secret keys and signatures, verify each other's signatures, and reject changes to the message, signature and public key. The script prints a transcript digest for the random cases so a run can be reproduced. This mode compiles the C reference, so it cannot be combined with `--pinned`.
+
+```sh
+python3 -B interop/check.py --library target/release/libuov_is_pkc.so --random 300
+```
+
 ### Checking the pinned digest against the reference without Rust
 
 `interop/reference_only.py` compiles the submission exactly as the default

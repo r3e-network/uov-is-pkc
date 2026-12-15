@@ -6,7 +6,6 @@ rust-version = "1.89"
 description = "UOV-Is-pkc (OV(16,160,64)-pkc) post-quantum signature scheme: key generation, signing and verification, with a C ABI for foreign callers"
 license = "MIT"
 repository = "https://github.com/r3e-network/uov-is-pkc"
-homepage = "https://github.com/r3e-network/uov-is-pkc"
 documentation = "https://docs.rs/uov-is-pkc"
 readme = "README.md"
 keywords = ["cryptography", "post-quantum", "uov", "signature", "pqc"]
@@ -23,7 +22,7 @@ portable = []
 [dependencies]
 aes = "0.8"
 ctr = "0.9"
-sha3 = "0.10"
+sha3 = { version = "0.10", features = ["zeroize"] }
 subtle = "2.6"
 zeroize = { version = "1.8", features = ["derive"] }
 

@@ -69,7 +69,8 @@ Proof. discriminate. Qed.
                 "solved_equation_verifies", "streaming_matches_expanded",
                 "triangle_index", "triangle_in_bounds",
                 "normalize_preserves_solution", "add_row_preserves_solution", "parameter_width",
-                "rust_agrees", "reject_changed_coefficient", "wrong_transform_order_changes_target"}
+                "back_substitute_solves", "back_substitute_normalized_solves", "rust_agrees", "reject_changed_coefficient",
+                "wrong_transform_order_changes_target"}
     if not required.issubset(claims):
         raise ValueError(f"Missing statements: {sorted(required.difference(claims))}")
     audit = "Require Import Uov Checks Compiled.\n"

@@ -51,4 +51,20 @@ mod tests {
         hash_into(&[b"x"], &mut short);
         assert_eq!(&long[..32], &short[..]);
     }
+
+    #[test]
+    fn standard_fips_202_shake256_vectors() {
+        // FIPS 202, SHAKE256 with 256 bits of output for the empty message and for "abc".
+        let mut out = [0u8; 32];
+        hash_into(&[b""], &mut out);
+        assert_eq!(
+            hex::encode(out),
+            "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f"
+        );
+        hash_into(&[b"abc"], &mut out);
+        assert_eq!(
+            hex::encode(out),
+            "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739"
+        );
+    }
 }

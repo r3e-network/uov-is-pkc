@@ -46,8 +46,37 @@ def cases():
         yield data[:32], data[32:48], data[48:]
 
 
+RANDOM_DOMAIN = b"UOV-Is-pkc/interop/random/v1"
+
+
+def random_inputs(count):
+    for counter in range(count):
+        header = hashlib.shake_256(
+            RANDOM_DOMAIN + counter.to_bytes(4, "big")
+        ).digest(50)
+        seed, salt = header[:32], header[32:48]
+        length = int.from_bytes(header[48:50], "big") % 2049
+        if counter % 50 == 0:
+            length = 65536
+        message = (
+            hashlib.shake_256(
+                RANDOM_DOMAIN + b"/m" + counter.to_bytes(4, "big")
+            ).digest(length)
+            if length
+            else b""
+        )
+        yield seed, salt, message
+
+
 def flip(data, offset):
     return data[:offset] + bytes([data[offset] ^ 1]) + data[offset + 1:]
+
+
+def p3_offset(signature):
+    """A P3 diagonal coefficient whose multiplier in this signature is nonzero."""
+    oil = int.from_bytes(signature[48:80], "little")
+    j = next(k for k in range(64) if (oil >> (4 * k)) & 15)
+    return 16 + (j * (129 - j) // 2) * 32
 
 
 def check(case, label, actual, expected):
@@ -55,7 +84,7 @@ def check(case, label, actual, expected):
         raise ValueError(f"case {case} failed at {label}")
 
 
-def compare(lib, ref=None):
+def compare(lib, ref=None, random_cases=0):
     # All byte buffers are binary. Explicit lengths are authoritative, even at NUL.
     buffer, size = c.c_char_p, c.c_size_t
     pair = [buffer, size]
@@ -96,9 +125,7 @@ def compare(lib, ref=None):
 
         # The diagonal oil-square coefficient has a nonzero multiplier exactly
         # when its corresponding signature nibble is nonzero.
-        oil = int.from_bytes(sig[48:80], "little")
-        j = next(k for k in range(64) if (oil >> (4 * k)) & 15)
-        diagonal = 16 + (j * (129 - j) // 2) * 32
+        diagonal = p3_offset(sig)
         for label, msg, public, proof in (
             ("message", flip(message, 0) if message else b"\x00", key, sig),
             ("vinegar", message, key, flip(sig, 0)),
@@ -117,8 +144,56 @@ def compare(lib, ref=None):
             negatives += 1
     check("finish", "negative case count", negatives, 854)
     check("finish", "round 3 response transcript", responses.hexdigest(), RESPONSES)
-    return {"cases": len(inputs), "negativeCasesPerVerifier": negatives,
-            "responsesSha256": RESPONSES, "startup": startup}
+    result = {"cases": len(inputs), "negativeCasesPerVerifier": negatives,
+              "responsesSha256": RESPONSES, "startup": startup}
+    if random_cases:
+        if ref is None:
+            raise ValueError("random differential cases need the C reference")
+        random_responses = hashlib.sha256()
+        random_negatives = 0
+        for i, (seed, salt, message) in enumerate(random_inputs(random_cases)):
+            pk, sk, signature = map(c.create_string_buffer, (PK, SK, SIG))
+            c_pk, c_sk, c_sig = map(c.create_string_buffer, (PK, SK, SIG))
+            check(f"random {i}", "Rust keypair",
+                  lib.uov_is_pkc_keypair(pk, PK, sk, SK, seed, 32), 0)
+            check(f"random {i}", "C keypair",
+                  ref.reference_keypair(c_pk, c_sk, seed), 0)
+            check(f"random {i}", "public key", pk.raw, c_pk.raw)
+            check(f"random {i}", "secret key", sk.raw, c_sk.raw)
+            check(f"random {i}", "Rust sign",
+                  lib.uov_is_pkc_sign(signature, SIG, message, len(message),
+                                      sk, SK, salt, 16), 0)
+            check(f"random {i}", "C sign",
+                  ref.reference_sign(c_sig, message, len(message), c_sk, salt), 0)
+            check(f"random {i}", "signature", signature.raw, c_sig.raw)
+            check(f"random {i}", "C verifies Rust",
+                  ref.reference_verify(message, len(message), c_pk,
+                                       signature, SIG), 0)
+            check(f"random {i}", "Rust verifies C",
+                  lib.uov_is_pkc_verify(message, len(message), pk, PK,
+                                       c_sig, SIG), 0)
+            random_responses.update(c_pk.raw)
+            random_responses.update(c_sk.raw)
+            random_responses.update(c_sig.raw)
+
+            flipped_message = (flip(message, i % len(message))
+                               if message else b"\x00")
+            diagonal = p3_offset(c_sig.raw)
+            for label, msg, public, proof in (
+                ("message", flipped_message, c_pk.raw, c_sig.raw),
+                ("signature", message, c_pk.raw,
+                 flip(c_sig.raw, i % SIG)),
+                ("public key", message, flip(c_pk.raw, diagonal), c_sig.raw),
+            ):
+                check(f"random {i}", f"C rejects {label}",
+                      ref.reference_verify(msg, len(msg), public, proof, SIG), -1)
+                check(f"random {i}", f"Rust rejects {label}",
+                      lib.uov_is_pkc_verify(msg, len(msg), public, PK, proof, SIG), -1)
+                random_negatives += 1
+        result["randomCases"] = random_cases
+        result["randomNegativeCasesPerVerifier"] = random_negatives
+        result["randomResponsesSha256"] = random_responses.hexdigest()
+    return result
 
 
 def main():
@@ -127,7 +202,13 @@ def main():
     source.add_argument("--archive", type=Path, help="local NIST UOV-R3.zip")
     source.add_argument("--pinned", action="store_true", help="check the fixed digest offline")
     parser.add_argument("--library", required=True, type=Path)
+    parser.add_argument("--random", type=int, default=0, metavar="COUNT",
+                        help="also compare COUNT deterministic random cases against the C reference")
     args = parser.parse_args()
+    if args.random < 0:
+        parser.error("--random must not be negative")
+    if args.pinned and args.random:
+        parser.error("--random needs the C reference and cannot be combined with --pinned")
     path = args.library.resolve(strict=True)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     lib = c.CDLL(str(path))
@@ -140,7 +221,7 @@ def main():
             with urllib.request.urlopen(URL, timeout=60) as response:
                 raw = response.read(8 * 1024 * 1024)
         with tempfile.TemporaryDirectory() as temp:
-            result = compare(lib, compile_reference(raw, Path(temp)))
+            result = compare(lib, compile_reference(raw, Path(temp)), args.random)
         result["archiveSha256"] = ARCHIVE_HASH
     check("finish", "Rust binary stability", hashlib.sha256(path.read_bytes()).hexdigest(), digest)
     print(json.dumps(dict(result, librarySha256=digest), indent=2))

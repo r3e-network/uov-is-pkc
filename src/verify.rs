@@ -6,14 +6,16 @@
 //!
 //! # Amortising the expansion
 //!
-//! Regenerating the vinegar parts of the public map from the seed is about three quarters of the
+//! Regenerating the vinegar parts of the public map from the seed is about two thirds of the
 //! cost of a one-shot [`verify`]. A verifier that checks many signatures under one key — a block
 //! validator, a batch endpoint — should expand once with [`crate::keys::expand_public_key`] and use
 //! [`verify_expanded`] for each signature, which leaves only the map evaluation and one hash.
 //!
-//! One-shot verification does not expand the key into a buffer. It streams the expansion through a
-//! fixed 16 KiB window, so a verifier that calls it interleaved with other work allocates nothing
-//! per signature; see [`crate::publicmap`] for why that matters.
+//! One-shot verification does not expand the key into a buffer. On x86-64 with VAES the keystream
+//! is multiplied into the accumulator directly from the encryption registers; the portable path
+//! streams the expansion through a fixed 16 KiB window. Either way a verifier that calls it
+//! interleaved with other work allocates nothing per signature; see [`crate::publicmap`] for why
+//! that matters.
 
 use subtle::ConstantTimeEq;
 

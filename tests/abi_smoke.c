@@ -9,6 +9,8 @@
  * Build (Linux):
  *   cc -I include -o abi_smoke tests/abi_smoke.c -L target/release -luov_is_pkc \
  *      -Wl,-rpath,'$ORIGIN/../target/release'
+ * Build (Windows, MSVC; link the cdylib import library, not the staticlib):
+ *   cl /W4 /WX /I include tests\abi_smoke.c /Fe:abi_smoke.exe /link /LIBPATH:target\release uov_is_pkc.dll.lib
  */
 #include <stdio.h>
 #include <stdlib.h>

@@ -12,18 +12,20 @@
 //! stops at the first invertible system. Its iteration count is observable.
 
 use sha3::digest::Update;
-use sha3::Shake256;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 use crate::gf16;
 use crate::hash;
 use crate::keys::{self, Error, SecretKey, Signature};
 use crate::params::*;
+use crate::workspace::Wiped;
 
 /// Signs `message` under `secret_key` with the 16-byte `salt`.
 ///
-/// The salt must come from a cryptographically secure random source and must never repeat for a
-/// given key and message; reusing it is not a forgery risk, but it does repeat the signature.
+/// Signing is deterministic in `(secret_key, message, salt)`. The salt is not secret — it is part of
+/// the signature — and must be freshly drawn from a cryptographically secure random source for each
+/// signature, as required by the scheme's usage contract. The API does not enforce freshness;
+/// repeating the same key, message and salt reproduces the same signature.
 pub fn sign(
     secret_key: &SecretKey,
     message: &[u8],
@@ -52,21 +54,24 @@ pub(crate) fn sign_wire(
     let s = keys::s(secret_key);
     let oil_space = keys::oil_space(secret_key);
 
-    // y = H(message || salt): the value the public map has to hit.
+    // y = H(message || salt) is the value the public map has to hit, and the base state of
+    // attempt `c` is H(message || salt || sk_seed || c). Both start with the same absorption of
+    // `message || salt`, so the message is only absorbed once.
+    let mut state = hash::absorb(&[message, salt]);
+    let target_state = state.clone();
+    state.update(&secret_key[..SK_SEED_BYTES]);
+    let base = state;
     let mut target = [0u8; M_BYTE];
-    hash::hash_into(&[message, salt], &mut target);
-
-    // The vinegar sample of attempt `c` is H(message || salt || sk_seed || c).
-    let base: Shake256 = hash::absorb(&[message, salt, &secret_key[..SK_SEED_BYTES]]);
+    hash::squeeze(target_state, &mut target);
 
     let mut vinegar = [0u8; V_BYTE];
     let mut oil = [0u8; O_BYTE];
     // The system is secret: it is built from the vinegar sample and the secret part of the map.
-    let mut matrix = Zeroizing::new(vec![0u8; O * BATCH]);
+    // Keeping it in a stack workspace avoids a heap allocation per attempt and wipes it on every
+    // exit, including an unwind.
+    let mut matrix = Wiped::<{ O * BATCH }>::new();
     let mut constant = [0u8; M_BYTE];
-    // The coefficients of the vinegar-vinegar form, `vinegar[i] * vinegar[j]` over the triangle,
-    // and the sample with one element per byte, which is what the scaled copies of the rows read.
-    let mut scalars = [0u8; TRI_V];
+    // The sample with one element per byte, which is what the scaled rows read.
     let mut sample = [0u8; V];
     let mut solved = false;
 
@@ -83,24 +88,17 @@ pub(crate) fn sign_wire(
 
         // The linear system in the oil variables: matrix = sum_k vinegar[k] * S[k]. Every term is
         // accumulated, including the zero ones, so the work does not depend on the sample.
-        matrix.fill(0);
-        gf16::madd_columns(&mut matrix, &sample, s);
+        matrix[..].fill(0);
+        gf16::madd_columns(&mut matrix[..], &sample, s);
 
-        // The constant term: the vinegar-vinegar form, plus the target. Row `i` of the triangle is
-        // the products of `vinegar[i]` with `vinegar[i..]`, one scaled copy, and the whole triangle
-        // is then one dispatched run: a 32-byte term is too small to pay the processor check for on
-        // its own.
+        // The constant term: the vinegar-vinegar form, plus the target. The triangle is the
+        // quadratic form in the sample, accumulated one weighted row at a time with the prepared
+        // matrices of the sample shared across the rows, rather than one term at a time.
         constant.fill(0);
-        let mut at = 0;
-        for i in 0..V {
-            gf16::scale_values(&mut scalars[at..at + V - i], &sample[i..V], sample[i]);
-            at += V - i;
-        }
-        debug_assert_eq!(at, TRI_V, "one coefficient per triangle entry");
-        gf16::madd_run(&mut constant, &scalars, &p1[..TRI_V * BATCH]);
+        gf16::quadratic_form(&mut constant, &sample, &p1[..TRI_V * BATCH]);
         gf16::add(&mut constant, &target);
 
-        if let Some(mut solution) = solve(&matrix, &constant) {
+        if let Some(mut solution) = solve(&matrix[..], &constant) {
             for (i, value) in solution.iter().enumerate() {
                 gf16::set(&mut oil, i, *value);
             }
@@ -113,7 +111,6 @@ pub(crate) fn sign_wire(
     // Never serialize the last unsuccessful sample as a signature.
     sample.zeroize();
     constant.zeroize();
-    scalars.zeroize();
     if !solved {
         vinegar.zeroize();
         oil.zeroize();

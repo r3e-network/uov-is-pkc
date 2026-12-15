@@ -290,8 +290,6 @@ Proof.
 Qed.
 
 
-(* Streaming public evaluation. f i denotes one coefficient times the
-   corresponding monomial. Window boundaries must not reset either index. *)
 Definition offset (n : nat) (f : vector) : vector := fun i => f (n + i)%nat.
 Lemma split_sum n k f :
   sum (n+k)%nat f = sum n f + sum k (offset n f).
@@ -301,6 +299,148 @@ Proof.
   - rewrite Nat.add_succ_r. cbn [sum]. rewrite IHk. unfold offset. ring.
 Qed.
 
+(* Back substitution for an upper-triangular system. Row k is solved
+   after every row below it, with the diagonal inverted in the field. *)
+Fixpoint back_substitute_from (fuel n : nat) (A : matrix) (b x : vector) : vector :=
+  match fuel with
+  | 0 => x
+  | S q =>
+      let tail := sum n (fun j => if Nat.ltb q j then A q j * x j else zero) in
+      let value := inverse (A q q) * (b q + tail) in
+      back_substitute_from q n A b (fun i => if Nat.eqb i q then value else x i)
+  end.
+
+Definition back_substitute n A b :=
+  back_substitute_from n n A b (fun _ => zero).
+
+Lemma sum_zero_below n f : (forall i, i < n -> f i = zero) -> sum n f = zero.
+Proof.
+  intros H. induction n as [|m IH]; cbn [sum].
+  - reflexivity.
+  - rewrite IH. 2:{ intros i Hi. apply H. lia. }
+    rewrite (H m ltac:(lia)). ring.
+Qed.
+
+Lemma sum_split_at n k f : k < n ->
+  sum n f = sum k f + f k + sum (n - S k) (offset (S k) f).
+Proof.
+  intros H.
+  assert (Hn : (S k + (n - S k))%nat = n) by lia.
+  replace (sum n f) with (sum (S k + (n - S k)) f) by (rewrite Hn; reflexivity).
+  rewrite split_sum.
+  change (sum (S k) f + sum (n - S k) (offset (S k) f) =
+          sum (S k) f + sum (n - S k) (offset (S k) f)).
+  reflexivity.
+Qed.
+
+Lemma sum_after n k f : k < n ->
+  sum n (fun j => if Nat.ltb k j then f j else zero) =
+  sum (n - S k) (offset (S k) f).
+Proof.
+  intros H. rewrite (sum_split_at n k (fun j => if Nat.ltb k j then f j else zero)) by lia.
+  assert (Hbefore : sum k (fun j => if Nat.ltb k j then f j else zero) = zero).
+  { apply sum_zero_below. intros j Hj.
+    rewrite (proj2 (Nat.ltb_ge k j) (ltac:(lia))). reflexivity. }
+  rewrite Hbefore, Nat.ltb_irrefl.
+  replace (zero + zero +
+    sum (n - S k) (offset (S k) (fun j => if Nat.ltb k j then f j else zero)))
+    with (sum (n - S k) (offset (S k) (fun j => if Nat.ltb k j then f j else zero)))
+    by ring.
+  apply sum_ext. intros m. unfold offset.
+  rewrite (proj2 (Nat.ltb_lt k (S k + m)) (ltac:(lia))). reflexivity.
+Qed.
+
+Lemma dot_upper n k A x : k < n -> (forall j, j < k -> A k j = zero) ->
+  dot n (A k) x = A k k * x k + sum (n - S k) (offset (S k) (fun j => A k j * x j)).
+Proof.
+  intros Hn H. unfold dot.
+  rewrite (sum_split_at n k (fun j => A k j * x j)) by lia.
+  assert (Hbefore : sum k (fun j => A k j * x j) = zero).
+  { apply sum_zero_below. intros j Hj. rewrite (H j Hj). ring. }
+  rewrite Hbefore. ring.
+Qed.
+
+Lemma back_substitute_from_unchanged fuel n A b x i :
+  fuel <= i -> back_substitute_from fuel n A b x i = x i.
+Proof.
+  revert x i. induction fuel as [|q IH]; intros x i H.
+  - reflexivity.
+  - cbn [back_substitute_from].
+    rewrite (IH (fun j => if Nat.eqb j q then
+        inverse (A q q) * (b q + sum n (fun u => if Nat.ltb q u then A q u * x u else zero))
+        else x j) i ltac:(lia)).
+    destruct (Nat.eqb i q) eqn:E.
+    + apply Nat.eqb_eq in E. lia.
+    + reflexivity.
+Qed.
+
+Lemma back_substitute_from_correct fuel n A b x :
+  fuel <= n ->
+  (forall k, k < fuel -> A k k <> zero) ->
+  (forall k j, k < fuel -> j < k -> A k j = zero) ->
+  forall k, k < fuel -> dot n (A k) (back_substitute_from fuel n A b x) = b k.
+Proof.
+  revert x. induction fuel as [|q IH]; intros x Hle Hdiag Htri k Hk.
+  - lia.
+  - cbn [back_substitute_from].
+    set (tail := sum n (fun j => if Nat.ltb q j then A q j * x j else zero)).
+    set (value := inverse (A q q) * (b q + tail)).
+    set (x' := fun i => if Nat.eqb i q then value else x i).
+    change (dot n (A k) (back_substitute_from q n A b x') = b k).
+    destruct (Nat.lt_ge_cases k q) as [Hlt | Hge].
+    + refine (IH x' _ _ _ k Hlt).
+      * lia.
+      * intros r Hr. apply Hdiag. lia.
+      * intros r j Hr Hjr. apply Htri; lia.
+    + assert (Hkq : k = q) by lia. subst k.
+      assert (Hqn : q < n) by lia.
+      rewrite (dot_upper n q A _ Hqn ltac:(intros j Hj; apply Htri; lia)).
+      rewrite (back_substitute_from_unchanged q n A b x' q ltac:(lia)).
+      assert (Hxq : x' q = value) by (unfold x'; rewrite Nat.eqb_refl; reflexivity).
+      rewrite Hxq.
+      assert (Htail : sum (n - S q)
+          (offset (S q) (fun j => A q j * back_substitute_from q n A b x' j))
+          = tail).
+      { unfold tail. rewrite sum_after with (k:=q) (f:=fun j => A q j * x j) by lia.
+        apply sum_ext. intros m. unfold offset.
+        rewrite (back_substitute_from_unchanged q n A b x' (S q + m) ltac:(lia)).
+        unfold x'. destruct (Nat.eqb (S q + m) q) eqn:E.
+        - apply Nat.eqb_eq in E. lia.
+        - reflexivity. }
+      rewrite Htail.
+      unfold value.
+      rewrite (Rmul_assoc field_ring (A q q) (inverse (A q q)) (b q + tail)).
+      rewrite normalize_nonzero by (apply Hdiag; lia).
+      rewrite (Rmul_1_l field_ring (b q + tail)).
+      rewrite <- (Radd_assoc field_ring (b q) tail tail).
+      rewrite (cancel tail). ring.
+Qed.
+
+Theorem back_substitute_solves n A b :
+  (forall k, k < n -> A k k <> zero) ->
+  (forall k j, k < n -> j < k -> A k j = zero) ->
+  forall k, k < n -> dot n (A k) (back_substitute n A b) = b k.
+Proof.
+  intros Hdiag Htri k Hk.
+  eapply back_substitute_from_correct; eauto; lia.
+Qed.
+
+(* Elimination normalizes each pivot row, so the diagonal of the system
+   handed to back substitution is one. *)
+Theorem back_substitute_normalized_solves n A b :
+  (forall k, k < n -> A k k = one) ->
+  (forall k j, k < n -> j < k -> A k j = zero) ->
+  forall k, k < n -> dot n (A k) (back_substitute n A b) = b k.
+Proof.
+  intros Hdiag Htri k Hk.
+  apply (back_substitute_solves n A b).
+  - intros r Hr. rewrite (Hdiag r Hr). exact one_nonzero.
+  - exact Htri.
+  - exact Hk.
+Qed.
+
+(* Streaming public evaluation. f i denotes one coefficient times the
+   corresponding monomial. Window boundaries must not reset either index. *)
 Fixpoint windows (sizes : list nat) (f : vector) : F :=
   match sizes with
   | [] => zero

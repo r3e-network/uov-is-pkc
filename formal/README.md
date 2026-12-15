@@ -64,6 +64,9 @@ statement is present and closed under the global context.
   supplies the same inputs in the same order.
 * Pivot normalization with a nonzero pivot and addition of a scaled row
   both preserve solutions in the field model.
+* Back substitution is proved for an arbitrary upper-triangular system
+  with nonzero diagonal: the vector it returns satisfies every row, using
+  the field inverse for the diagonal and values already solved below it.
 * Coq checks the theorem dependencies and the concrete table agreement.
   A single field-table error and an out-of-order matrix transform have
   concrete negative examples.
@@ -71,11 +74,12 @@ statement is present and closed under the global context.
 
 ## Limits
 
-The statement assumes a correct solver result. It does not establish that
-the solver succeeds, that a public key came from a seed, or that the scheme
-resists forgery. The coefficient equations are a mathematical model. The
-bridge exercises compiled arithmetic, not the entire Rust implementation,
-the compiler, the FFI, individual SIMD paths, side channels, SHAKE or AES.
-Run the independent algebra tests, reference vectors, ABI tests and fuzz
-targets as separate checks. Re-run this gate when the code or compiler
-changes.
+The back-substitution theorem assumes the triangular shape and nonzero
+pivots that elimination is meant to produce; it does not establish that the
+elimination itself is correct for every input, that a public key came from a
+seed, or that the scheme resists forgery. The coefficient equations are a
+mathematical model. The bridge exercises compiled arithmetic, not the entire
+Rust implementation, the compiler, the FFI, individual SIMD paths, side
+channels, SHAKE or AES. Run the independent algebra tests, reference vectors,
+ABI tests and fuzz targets as separate checks. Re-run this gate when the code
+or compiler changes.

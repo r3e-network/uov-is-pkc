@@ -6,12 +6,13 @@
 //! keystream. The public key is finally derived from the central map and `O` by the two transforms
 //! at the bottom of this file, which is the whole of UOV key generation.
 
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::gf16;
 use crate::hash;
 use crate::params::*;
 use crate::prng;
+use crate::workspace::Wiped;
 
 /// A compressed UOV-Is-pkc public key: `pk_seed || P3`, 66,576 bytes.
 #[derive(Clone, PartialEq, Eq)]
@@ -186,12 +187,25 @@ pub fn expand_public_key(compressed: &[u8]) -> Vec<u8> {
         PUBLIC_KEY_BYTES,
         "compressed public key is {PUBLIC_KEY_BYTES} bytes"
     );
-    let mut expanded = vec![0u8; EXPANDED_PUBLIC_KEY_BYTES];
     let seed: &[u8; PK_SEED_BYTES] = compressed[..PK_SEED_BYTES]
         .try_into()
         .expect("the seed is a fixed-size prefix");
-    prng::expand(seed, &mut expanded[..P1_BYTES + P2_BYTES]);
-    expanded[P1_BYTES + P2_BYTES..].copy_from_slice(&compressed[PK_SEED_BYTES..]);
+    // The allocation is filled directly, without a zeroing pass first: the keystream writes
+    // `P1 || P2` and the compressed key's `P3` is copied behind it.
+    let mut expanded: Vec<u8> = Vec::with_capacity(EXPANDED_PUBLIC_KEY_BYTES);
+    // SAFETY: the capacity is exactly `EXPANDED_PUBLIC_KEY_BYTES`; the keystream writes the
+    // first `P1_BYTES + P2_BYTES` bytes and the copy writes the remaining `P3_BYTES`, so every
+    // byte is initialised before the length is set.
+    unsafe {
+        let out = expanded.as_mut_ptr();
+        prng::expand_raw(seed, out, P1_BYTES + P2_BYTES);
+        std::ptr::copy_nonoverlapping(
+            compressed.as_ptr().add(PK_SEED_BYTES),
+            out.add(P1_BYTES + P2_BYTES),
+            P3_BYTES,
+        );
+        expanded.set_len(EXPANDED_PUBLIC_KEY_BYTES);
+    }
     expanded
 }
 
@@ -204,37 +218,53 @@ pub fn expand_public_key(compressed: &[u8]) -> Vec<u8> {
 /// keystream `P1 || P2`, the two triangular transforms accumulate into `S` in place, and every
 /// entry of `P3` is written into the public key as soon as it is known, so no second buffer of
 /// either size is ever allocated or has to be wiped. `P3` is read off `S` after the first transform
-/// only, which is the intermediate value the scheme defines it on. The intermediates that do hold
-/// secret material — the hashed seed, the oil space and its prepared form — are wiped when this
-/// function returns.
+/// only, which is the intermediate value the scheme defines it on. The secret intermediates — the
+/// hashed seed and oil space, their temporary flat form, the prepared scalars and the column
+/// workspace — live in stack or owned buffers with a wiping drop, and the temporary forms are
+/// wiped as soon as their products are built.
 pub fn keypair_from_seed(seed: &[u8; SK_SEED_BYTES]) -> (PublicKey, SecretKey) {
-    // pk_seed || O = SHAKE-256(sk_seed), 16 + 3,072 bytes.
-    let mut material = Zeroizing::new(vec![0u8; PK_SEED_BYTES + V_BYTE * O]);
-    hash::hash_into(&[seed], &mut material);
-    let (pk_seed, oil_space) = material.split_at(PK_SEED_BYTES);
+    // pk_seed || O = SHAKE-256(sk_seed), 16 + 3,072 bytes. The workspace holds the oil space,
+    // which is secret, so it is a wiped stack buffer rather than a heap allocation.
+    let mut material = Wiped::<{ PK_SEED_BYTES + V_BYTE * O }>::new();
+    hash::hash_into(&[seed], &mut material[..]);
+    let (pk_seed, oil_space) = material[..].split_at(PK_SEED_BYTES);
 
     // The oil space as one row of prepared scalars per vinegar index: row `k` holds `O[i][k]` for
     // every oil row `i`. That is the form every product below multiplies by, and each element is
-    // used between 64 and 96 times, so each is prepared once here.
-    let mut elements = Zeroizing::new(vec![0u8; V * O]);
-    for k in 0..V {
-        for i in 0..O {
-            let packed = &oil_space[i * V_BYTE..(i + 1) * V_BYTE];
-            elements[k * O + i] = gf16::get(packed, k);
+    // used between 64 and 96 times, so each is prepared once here. The temporary flat form is
+    // wiped as soon as the prepared rows exist.
+    let oil = {
+        let mut elements = Wiped::<{ V * O }>::new();
+        for k in 0..V {
+            for i in 0..O {
+                let packed = &oil_space[i * V_BYTE..(i + 1) * V_BYTE];
+                elements[k * O + i] = gf16::get(packed, k);
+            }
         }
-    }
-    let oil = gf16::Scalars::new(O, &elements);
+        gf16::Scalars::new(O, &elements[..])
+    };
 
     // P1 || P2 = the AES-128-CTR keystream of pk_seed, generated straight into the secret key,
-    // where the same bytes are P1 and the starting value of S.
-    let mut sk = SecretKey(vec![0u8; SECRET_KEY_BYTES]);
-    let secret = &mut sk.0;
-    secret[..SK_SEED_BYTES].copy_from_slice(seed);
-    secret[SK_SEED_BYTES..SK_SEED_BYTES + V_BYTE * O].copy_from_slice(oil_space);
+    // where the same bytes are P1 and the starting value of S. The allocation is filled
+    // directly, with no zeroing pass, since every byte is written here.
     let seed_array: &[u8; PK_SEED_BYTES] = pk_seed.try_into().expect("16-byte prefix");
-    let central = &mut secret[SK_SEED_BYTES + V_BYTE * O..];
-    prng::expand(seed_array, central);
-    let (p1, s) = central.split_at_mut(P1_BYTES);
+    let mut secret_bytes: Vec<u8> = Vec::with_capacity(SECRET_KEY_BYTES);
+    // SAFETY: the capacity is exactly `SECRET_KEY_BYTES` and the seed, oil space and keystream
+    // cover all of it before the length is set.
+    let mut sk = unsafe {
+        let out = secret_bytes.as_mut_ptr();
+        std::ptr::copy_nonoverlapping(seed.as_ptr(), out, SK_SEED_BYTES);
+        std::ptr::copy_nonoverlapping(oil_space.as_ptr(), out.add(SK_SEED_BYTES), V_BYTE * O);
+        prng::expand_raw(
+            seed_array,
+            out.add(SK_SEED_BYTES + V_BYTE * O),
+            P1_BYTES + P2_BYTES,
+        );
+        secret_bytes.set_len(SECRET_KEY_BYTES);
+        SecretKey(secret_bytes)
+    };
+    let secret = &mut sk.0;
+    let (p1, s) = secret[SK_SEED_BYTES + V_BYTE * O..].split_at_mut(P1_BYTES);
 
     // S += P1 * O. Entry (i, i + k) of P1, a whole row of the triangle, multiplies oil row i + k
     // into row i of S; the sources of a row are gathered so that the row is one dispatch.
@@ -254,21 +284,27 @@ pub fn keypair_from_seed(seed: &[u8; SK_SEED_BYTES]) -> (PublicKey, SecretKey) {
     // so that entry (a, b) of the triangle ends up as T[a][b] + T[b][a].
     let mut public = vec![0u8; PUBLIC_KEY_BYTES];
     public[..PK_SEED_BYTES].copy_from_slice(pk_seed);
-    let p3 = &mut public[PK_SEED_BYTES..];
-    let mut column = Zeroizing::new(vec![0u8; O * BATCH]);
+    // Every entry of the upper triangle is one fixed-size block; an entry of `P3` receives the
+    // column's contribution through its whole block at once, with no length check per add.
+    let p3_blocks = public[PK_SEED_BYTES..].as_chunks_mut::<BATCH>().0;
     let mut blocks: Vec<&[u8; BATCH]> = Vec::with_capacity(V);
-    for j in 0..O {
-        column.fill(0);
-        blocks.clear();
-        for k in 0..V {
-            let at = (k * O + j) * BATCH;
-            blocks.push(s[at..at + BATCH].try_into().expect("one block per row"));
-        }
-        gf16::madd_each_run::<BATCH>(&mut column, &blocks, &oil, 0..V);
-        for (i, block) in column.as_chunks::<BATCH>().0.iter().enumerate() {
-            let (a, b) = if i <= j { (i, j) } else { (j, i) };
-            let at = tri_index(a, b, O) * BATCH;
-            gf16::add(&mut p3[at..at + BATCH], block);
+    {
+        let mut column = Wiped::<{ O * BATCH }>::new();
+        for j in 0..O {
+            column[..].fill(0);
+            blocks.clear();
+            for k in 0..V {
+                let at = (k * O + j) * BATCH;
+                blocks.push(s[at..at + BATCH].try_into().expect("one block per row"));
+            }
+            gf16::madd_each_run::<BATCH>(&mut column[..], &blocks, &oil, 0..V);
+            for (i, block) in column.as_chunks::<BATCH>().0.iter().enumerate() {
+                let (a, b) = if i <= j { (i, j) } else { (j, i) };
+                let target = &mut p3_blocks[tri_index(a, b, O)];
+                for (dst, src) in target.iter_mut().zip(block) {
+                    *dst ^= *src;
+                }
+            }
         }
     }
 

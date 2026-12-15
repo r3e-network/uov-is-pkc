@@ -89,7 +89,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cl /nologo /W4 /WX /I include tests\abi_smoke.c /Fe:abi_smoke.exe /link /LIBPATH:target\release uov_is_pkc.lib
+          cl /nologo /W4 /WX /I include tests\abi_smoke.c /Fe:abi_smoke.exe /link /LIBPATH:target\release uov_is_pkc.dll.lib
           $env:PATH = "$PWD\target\release;$env:PATH"
           .\abi_smoke.exe
 

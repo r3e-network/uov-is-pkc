@@ -20,8 +20,12 @@ alone does not validate the provenance of a secret key or an expanded map.
 * The portable GF(16) path uses fixed arithmetic for secret multipliers.
   Public evaluation may group by public values. Verification must allocate
   zero bytes on both paths, including through the C interface.
+* Every run-time-dispatched kernel checks the complete instruction set it
+  executes. The fused VAES public fold requires GFNI in addition to the VAES
+  stream's features; a VAES processor without GFNI uses the windowed evaluator.
 * An exhausted signer returns -3 without serializing a failed sample.
-  Known secret buffers should be wiped on drop. Retry count remains
+  Known secret buffers should be wiped on drop, including SHAKE-256 sponge
+  states via the `sha3` crate's `zeroize` feature. Retry count remains
   observable. Neither functional tests nor the algebraic proofs certify
   machine-level timing, the compiler, raw pointers or all secret copies.
 * Repeating the same signing inputs reproduces the signature. Both verifiers
@@ -32,7 +36,12 @@ alone does not validate the provenance of a secret key or an expanded map.
 Run `cargo test --locked`, `cargo test --release --locked` and
 `cargo test --release --locked --features portable`. The portable feature
 bypasses this library's GFNI and VAES dispatch. Dependencies can still use
-hardware acceleration. Check the C header against the shared library and
-repeat the pinned cross-implementation test. Test and production toolchains
-should use the same lockfile. Run the proof and fuzz commands from their
-respective directories as described in the companion guides.
+hardware acceleration. Check the C header against the shared library, run the
+pinned cross-implementation test, and run `interop/check.py --random COUNT`
+against the C reference for deterministic randomized differential cases. Run
+`interop/nist_kat.py` against the standard `PQCsignKAT_348704.rsp` for the
+full 100-case NIST KAT. Cross-check non-x86 compilation with
+`RUSTFLAGS="-D warnings"` for `wasm32-unknown-unknown` and
+`aarch64-unknown-linux-gnu`. Test and production toolchains should use the
+same lockfile. Run the proof and fuzz commands from their respective
+directories as described in the companion guides.

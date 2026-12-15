@@ -101,8 +101,10 @@ int uov_is_pkc_keypair(unsigned char *public_key, size_t public_key_len,
  *
  * Signing is a pure function of the secret key, the message and the 16-byte salt: the library reads
  * no random source of its own, so a caller that supplies the same three inputs always gets the same
- * signature. The salt must be freshly drawn from a cryptographically secure random source for every
- * signature; reusing it across two different messages breaks the security proof.
+ * signature. The salt is not secret (it is carried in the signature) and must be freshly drawn from
+ * a cryptographically secure random source for every signature, as required by the scheme's usage
+ * contract. Freshness is not enforced by the library; repeating the same key, message and salt
+ * reproduces the same signature deterministically.
  *
  * signature       output, exactly uov_is_pkc_signature_bytes() bytes
  * signature_len   must equal uov_is_pkc_signature_bytes()

@@ -234,9 +234,10 @@ pub fn add(accu: &mut [u8], a: &[u8]) {
 /// partial sums in registers instead of writing the accumulator after every term. A 32-byte term
 /// is too small to pay for either on its own.
 ///
-/// Every vector is processed whatever its scalar, zero included. The multipliers are turned into
-/// the form the vector code multiplies by by arithmetic, never by a table lookup at an address a
-/// value selects, and the prepared form is wiped once the run is complete.
+/// Every vector is processed whatever its scalar, zero included. The multiplier of every scalar is
+/// turned into the form the vector code multiplies by by arithmetic, never by a table lookup at
+/// an address a value selects, and on 32-byte vectors it is built and used in registers without
+/// being stored.
 ///
 /// # Panics
 ///
@@ -262,6 +263,71 @@ pub fn madd_run(accu: &mut [u8], scalars: &[u8], vectors: &[u8]) {
     }
     for (scalar, term) in scalars.iter().zip(vectors.chunks_exact(len)) {
         madd(accu, term, *scalar);
+    }
+}
+
+/// `accu ^= Σ_{i <= j} values[i] * values[j] * triangle[i, j]`: the weighted sum of the entries of a
+/// batched upper-triangular matrix.
+///
+/// `values` holds `dim` elements, one per byte, and `triangle` holds the `dim * (dim + 1) / 2`
+/// entries of an upper-triangular `dim x dim` matrix in the row-major order of
+/// [`params::tri_index`](crate::params::tri_index), each a vector of `accu.len()` bytes: row `i`
+/// holds the `dim - i` entries `(i, i)` to `(i, dim - 1)` one after the other. Each entry is
+/// accumulated once, multiplied by the product of the two elements of `values` that select it,
+/// and added to `accu`.
+///
+/// This is the vinegar-vinegar form of signing. Written as a sum of terms it would compute a
+/// `dim * (dim + 1) / 2` scalar products and scale as many vectors; here it is one weighted sum
+/// per row: the row is accumulated with the weights `values[j]`, and the finished row is scaled
+/// by `values[i]`. Every entry is processed whatever its weights, zero included. The multipliers
+/// are built from the values arithmetically, never by a table lookup at an address a value
+/// selects, and the prepared form is wiped once the sum is complete, so the values leave no more
+/// of a trace than the vectors they scale.
+///
+/// On processors with the vector instructions a 32-byte entry is accumulated eight rows at a
+/// time, sharing the read of each row's multiplier between the eight rows; any other length or a
+/// triangle wider than 128 rows falls back to the element-by-element form.
+///
+/// # Panics
+///
+/// If `accu` is empty or `triangle` does not hold exactly one vector of `accu.len()` bytes per
+/// entry of the upper triangle.
+pub fn quadratic_form(accu: &mut [u8], values: &[u8], triangle: &[u8]) {
+    let dim = values.len();
+    let len = accu.len();
+    assert!(len > 0, "quadratic_form needs a non-empty accumulator");
+    let entries = dim
+        .checked_mul(dim + 1)
+        .map(|all| all / 2)
+        .and_then(|pairs| pairs.checked_mul(len))
+        .expect("quadratic form length overflow");
+    assert_eq!(
+        triangle.len(),
+        entries,
+        "quadratic_form needs one vector per triangle entry"
+    );
+    #[cfg(target_arch = "x86_64")]
+    if vector::available() && len == 32 && dim <= 128 {
+        // SAFETY: `available` checked AVX2 and GFNI; the lengths are checked above, so every
+        // access of the kernel is inside `triangle` and `accu`, and the prepared matrices hold
+        // one entry per element of `values`.
+        unsafe {
+            let mut prepared = vector::PreparedBroadcast::new();
+            let view = prepared.as_mut_ptr(dim);
+            vector::broadcast_matrices(values, view);
+            vector::quadratic_form(accu.as_mut_ptr(), dim, triangle.as_ptr(), prepared.as_ptr());
+        }
+        return;
+    }
+    for i in 0..dim {
+        let start = i * (2 * dim - i + 1) / 2;
+        for (j, at) in (i..dim).zip(start..) {
+            let scalar = mul(values[i], values[j]);
+            let entry = &triangle[at * len..][..len];
+            for (target, &byte) in accu.iter_mut().zip(entry) {
+                *target ^= packed_mul(byte, scalar);
+            }
+        }
     }
 }
 
@@ -358,9 +424,14 @@ impl Scalars {
         let bytes: Vec<u8> = scalars.iter().map(|&s| s & 0x0f).collect();
         #[cfg(target_arch = "x86_64")]
         let matrices = if vector::available() {
-            let mut matrices = vec![[0u8; 8]; scalars.len()];
-            // SAFETY: `available` checked AVX2 and GFNI, and the matrices are one per scalar.
-            unsafe { vector::matrices(&bytes, &mut matrices) };
+            // The preparation writes every matrix, so the allocation needs no zeroing pass first.
+            let mut matrices: Vec<[u8; 8]> = Vec::with_capacity(bytes.len());
+            // SAFETY: `available` checked AVX2 and GFNI, the capacity is one matrix per element of
+            // `bytes`, and `matrices` writes every slot before the length is set.
+            unsafe {
+                vector::matrices(&bytes, matrices.as_mut_ptr());
+                matrices.set_len(bytes.len());
+            }
             matrices
         } else {
             Vec::new()
@@ -483,7 +554,7 @@ pub fn madd_columns(accu: &mut [u8], scalars: &[u8], rows: &[u8]) {
             while !rest.is_empty() {
                 let (block, tail) = rest.split_at(rest.len().min(64));
                 let mut prepared = vector::Prepared::new();
-                let view = prepared.as_mut(block.len());
+                let view = prepared.as_mut_ptr(block.len());
                 vector::matrices(block, view);
                 vector::madd_columns(
                     accu.as_mut_ptr(),
@@ -735,6 +806,14 @@ pub fn back_substitute(rows: &[[u8; 32]], b: &[u8], solution: &mut [u8]) {
     products.zeroize();
 }
 
+/// The multiplier table [`madd_run_public`] indexes by a public value, for a caller that folds
+/// the coefficient vectors as the keystream produces them instead of writing them to a window
+/// first. Only public values may index it.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn public_matrices() -> *const [u8; 8] {
+    vector::MATRICES.as_ptr()
+}
+
 /// [`madd_run`] for values that are already public:
 /// `accu ^= Σ values[i] * vectors[i * accu.len()..][..accu.len()]`.
 ///
@@ -854,15 +933,25 @@ mod vector {
     ///
     /// Nothing is written when the block is made: the matrices are the only bytes that ever hold
     /// data, so the block starts out uninitialised and the wipe covers exactly the matrices that
-    /// were prepared, as one bulk fill. `Zeroize` on an array of arrays stores zero one byte at a
-    /// time, which for a block of matrices costs more than preparing them, and a block that is
-    /// zeroed when it is made and wiped whole costs more than the work it saves on every column of
-    /// the elimination.
+    /// were prepared. `Zeroize` on an array of arrays stores zero one byte at a time, which for a
+    /// block of matrices costs more than preparing them, and a block that is zeroed when it is made
+    /// and wiped whole costs more than the work it saves on every column of the elimination.
+    ///
+    /// The storage is never viewed as a slice of initialised bytes: the prepared region is handed
+    /// to [`matrices`] as a raw pointer, which writes each matrix before it is read. Forming a
+    /// reference to uninitialised memory would be undefined behaviour even for `[u8; 8]`.
+    #[repr(C, align(8))]
     pub(super) struct Prepared {
-        /// How many of the matrices hold data: the ones from the last call to [`Self::as_mut`].
+        /// How many of the matrices hold data: the ones from the last call to
+        /// [`Self::as_mut_ptr`].
         used: usize,
         data: [MaybeUninit<[u8; 8]>; 64],
     }
+
+    // `repr(C, align(8))` puts `data` at offset 8 on x86-64 and aligns every eight-byte matrix for
+    // the `u64` volatile wipe in `Drop`.
+    const _: () = assert!(core::mem::align_of::<Prepared>() >= 8);
+    const _: () = assert!(core::mem::offset_of!(Prepared, data) % 8 == 0);
 
     impl Prepared {
         pub(super) fn new() -> Self {
@@ -873,11 +962,14 @@ mod vector {
         }
 
         /// The first `len` matrices, unwritten, for [`matrices`] to fill.
-        pub(super) fn as_mut(&mut self, len: usize) -> &mut [[u8; 8]] {
-            // SAFETY: `len` is at most the number of scalars of a block, which is at most 64, the
-            // number of matrices; the block is a local of the caller, not aliased here.
+        ///
+        /// Returns a raw pointer because the matrices are uninitialised until [`matrices`] writes
+        /// them. The pointer stays valid for writes of `len` matrices while the borrow of `self` is
+        /// live.
+        pub(super) fn as_mut_ptr(&mut self, len: usize) -> *mut [u8; 8] {
+            debug_assert!(len <= 64, "at most 64 matrices fit in Prepared");
             self.used = self.used.max(len);
-            unsafe { core::slice::from_raw_parts_mut(self.data.as_mut_ptr().cast(), len) }
+            self.data.as_mut_ptr().cast()
         }
 
         pub(super) fn as_ptr(&self) -> *const [u8; 8] {
@@ -890,10 +982,67 @@ mod vector {
             // One volatile store per matrix, not a bulk fill: the bulk fill is a call to `memset`,
             // and a call is more than the wipe of a block of a few matrices.
             for matrix in self.data.iter_mut().take(self.used) {
-                // SAFETY: the matrix is one of the prepared ones, so it holds a value; the block
-                // is still alive and is not aliased here, and the eight bytes of a matrix are one
-                // `u64` on every supported target.
+                // SAFETY: the matrix is one of the prepared ones; the block is still alive and
+                // uniquely borrowed here, and the `u64` store is aligned by the layout assertion
+                // above and covers exactly the eight bytes of the matrix.
                 unsafe { matrix.as_mut_ptr().cast::<u64>().write_volatile(0) };
+            }
+        }
+    }
+
+    /// A 32-byte matrix aligned for a 256-bit store, so that the volatile wipe in the drop of
+    /// [`PreparedBroadcast`] can use one aligned store.
+    #[repr(C, align(32))]
+    struct BroadcastBlock([u8; 32]);
+
+    /// A block of up to 128 prepared multiplier matrices, each copied into every 64-bit lane, and
+    /// wiped on drop.
+    ///
+    /// The affine instruction takes its matrix as a 256-bit operand, so a multiplier that is
+    /// reused across many terms is cheaper to read as a full broadcast vector than to broadcast
+    /// from its eight-byte form on every term. The layout and wipe follow [`Prepared`].
+    #[repr(C, align(32))]
+    pub(super) struct PreparedBroadcast {
+        /// How many of the matrices hold data: the ones from the last call to
+        /// [`Self::as_mut_ptr`].
+        used: usize,
+        data: [MaybeUninit<BroadcastBlock>; 128],
+    }
+
+    const _: () = assert!(core::mem::align_of::<PreparedBroadcast>() >= 32);
+    const _: () = assert!(core::mem::offset_of!(PreparedBroadcast, data) % 32 == 0);
+
+    impl PreparedBroadcast {
+        pub(super) fn new() -> Self {
+            Self {
+                used: 0,
+                data: [const { MaybeUninit::uninit() }; 128],
+            }
+        }
+
+        /// The first `len` matrices, unwritten, for [`broadcast_matrices`] to fill.
+        pub(super) fn as_mut_ptr(&mut self, len: usize) -> *mut [u8; 32] {
+            debug_assert!(len <= 128, "at most 128 matrices fit in PreparedBroadcast");
+            self.used = self.used.max(len);
+            self.data.as_mut_ptr().cast()
+        }
+
+        pub(super) fn as_ptr(&self) -> *const [u8; 32] {
+            self.data.as_ptr().cast()
+        }
+    }
+
+    impl Drop for PreparedBroadcast {
+        fn drop(&mut self) {
+            for matrix in self.data.iter_mut().take(self.used) {
+                // SAFETY: the matrix is one of the prepared ones, aligned by the layout assertion
+                // above; one volatile 256-bit store covers exactly its 32 bytes.
+                unsafe {
+                    matrix
+                        .as_mut_ptr()
+                        .cast::<__m256i>()
+                        .write_volatile(_mm256_setzero_si256())
+                };
             }
         }
     }
@@ -1089,6 +1238,10 @@ mod vector {
     #[target_feature(enable = "avx2,gfni")]
     #[inline]
     unsafe fn scale_xor<const XOR: bool>(accu: *mut u8, a: *const u8, len: usize, scalar: u8) {
+        // A scalar is a GF(16) element in the low nibble. Canonicalise it here so the short
+        // `gf2p8mul` kernel and the long affine-matrix kernel agree for any byte a caller passes;
+        // the raw byte is not a valid GF(16) multiplier above 15.
+        let scalar = scalar & 0x0f;
         // SAFETY: `len` bytes behind `a` are readable and `len` bytes behind `accu` are writable;
         // every access is within `len`.
         unsafe {
@@ -1240,34 +1393,24 @@ mod vector {
 
     /// The run of [`madd`]s of [`super::madd_run`].
     ///
-    /// A run of 32-byte vectors, the common case, prepares the matrix of every scalar first and
-    /// then pays one broadcast, one affine and one XOR per term, in four accumulator registers in
-    /// rotation so that the terms do not wait on one another; see [`madd_run_prepared`]. A run of
+    /// A run of 32-byte vectors, the common case, builds the multiplier matrix of every scalar
+    /// arithmetically in registers and applies it right away, in four accumulator registers in
+    /// rotation so that the terms do not wait on one another; see [`madd_run_32`]. A run of
     /// vectors of any other length is one scaled addition per term.
     ///
     /// No call and no panic path inside the loops: see [`scale_xor`].
     #[target_feature(enable = "avx2,gfni")]
     pub(super) unsafe fn madd_run(accu: &mut [u8], scalars: &[u8], vectors: &[u8]) {
         // SAFETY: the caller checked AVX2 and GFNI, and that `vectors` holds exactly one vector of
-        // `accu.len()` bytes per scalar; the blocks of matrices are prepared before the kernel
-        // reads them.
+        // `accu.len()` bytes per scalar; every access below is inside both.
         unsafe {
             let len = accu.len();
             let target = accu.as_mut_ptr();
-            let mut source = vectors.as_ptr();
             if len == 32 {
-                let mut rest = scalars;
-                while !rest.is_empty() {
-                    let (block, tail) = rest.split_at(rest.len().min(64));
-                    let mut prepared = Prepared::new();
-                    let view = prepared.as_mut(block.len());
-                    matrices(block, view);
-                    madd_run_prepared(target, source, block.len(), view.as_ptr());
-                    source = source.add(block.len() * 32);
-                    rest = tail;
-                }
+                madd_run_32(target, scalars, vectors.as_ptr());
                 return;
             }
+            let mut source = vectors.as_ptr();
             for &scalar in scalars {
                 scale_xor::<true>(target, source, len, scalar);
                 source = source.add(len);
@@ -1275,23 +1418,23 @@ mod vector {
         }
     }
 
-    /// [`super::madd_run`] over `count` 32-byte vectors whose scalars are already prepared:
-    /// `accu ^= Σ_k sources[k] * scalars[k]`.
+    /// `accu ^= Σ_k vectors[k * 32..][..32] * scalars[k]` over 32-byte vectors.
     ///
-    /// Four terms per iteration, one per accumulator register in rotation, so that the terms do not
-    /// wait on one another; a term is one load of its vector, one broadcast of its prepared matrix,
-    /// one affine and one XOR.
+    /// Four scalars at a time: the multiplier matrices of the four are assembled arithmetically in
+    /// one 256-bit register, one per 64-bit lane, exactly as [`matrices`] builds them; a permute
+    /// then copies each lane into every lane of its own register, and the vector of that term is
+    /// multiplied and added into one of four accumulators. Building the matrices in registers and
+    /// using them there removes the storage that [`matrices`] and [`Prepared`] would otherwise
+    /// write, read back and wipe for every scalar of the run.
+    ///
+    /// The terms of a last group of fewer than four scalars are multiplied one at a time by the
+    /// matrix [`matrix_of`] builds for their scalar.
     ///
     /// No call and no panic path inside: see [`scale_xor`].
     #[target_feature(enable = "avx2,gfni")]
-    pub(super) unsafe fn madd_run_prepared(
-        accu: *mut u8,
-        sources: *const u8,
-        count: usize,
-        matrices: *const [u8; 8],
-    ) {
-        // SAFETY: the caller checked that `sources` holds `count` vectors of 32 bytes and that
-        // there are `count` matrices; every access below is inside them.
+    pub(super) unsafe fn madd_run_32(accu: *mut u8, scalars: &[u8], vectors: *const u8) {
+        // SAFETY: the caller checked AVX2 and GFNI, and that `vectors` holds one 32-byte vector
+        // per scalar; every access below is inside both.
         unsafe {
             let target = accu.cast::<__m256i>();
             let mut sums = [
@@ -1300,70 +1443,181 @@ mod vector {
                 _mm256_setzero_si256(),
                 _mm256_setzero_si256(),
             ];
-            let mut source = sources.cast::<__m256i>();
-            let mut at = 0;
-            // Four prepared matrices fill one register, one per 64-bit lane; a permute copies each
-            // into every lane of its own register, so four terms pay five loads instead of eight.
+            let zero = _mm256_setzero_si256();
+            // The lanes of the packed matrices as 32-bit words; a permute copies the two words of
+            // one matrix into all four 64-bit lanes of its register.
             let place = [
                 _mm256_setr_epi32(0, 1, 0, 1, 0, 1, 0, 1),
                 _mm256_setr_epi32(2, 3, 2, 3, 2, 3, 2, 3),
                 _mm256_setr_epi32(4, 5, 4, 5, 4, 5, 4, 5),
                 _mm256_setr_epi32(6, 7, 6, 7, 6, 7, 6, 7),
             ];
-            while at + 4 <= count {
-                let block = _mm256_loadu_si256(matrices.add(at).cast::<__m256i>());
-                sums[0] = _mm256_xor_si256(
-                    sums[0],
-                    _mm256_gf2p8affine_epi64_epi8(
-                        _mm256_loadu_si256(source),
-                        _mm256_permutevar8x32_epi32(block, place[0]),
-                        0,
-                    ),
-                );
-                sums[1] = _mm256_xor_si256(
-                    sums[1],
-                    _mm256_gf2p8affine_epi64_epi8(
-                        _mm256_loadu_si256(source.add(1)),
-                        _mm256_permutevar8x32_epi32(block, place[1]),
-                        0,
-                    ),
-                );
-                sums[2] = _mm256_xor_si256(
-                    sums[2],
-                    _mm256_gf2p8affine_epi64_epi8(
-                        _mm256_loadu_si256(source.add(2)),
-                        _mm256_permutevar8x32_epi32(block, place[2]),
-                        0,
-                    ),
-                );
-                sums[3] = _mm256_xor_si256(
-                    sums[3],
-                    _mm256_gf2p8affine_epi64_epi8(
-                        _mm256_loadu_si256(source.add(3)),
-                        _mm256_permutevar8x32_epi32(block, place[3]),
-                        0,
-                    ),
-                );
-                source = source.add(4);
-                at += 4;
+            let units = UNIT.map(|unit| _mm256_set1_epi64x(unit as i64));
+            let (blocks, rest) = scalars.as_chunks::<4>();
+            let mut source = vectors.cast::<__m256i>();
+            for block in blocks {
+                let bytes = _mm_cvtsi32_si128(u32::from_le_bytes(*block) as i32);
+                let values = _mm256_and_si256(_mm256_cvtepu8_epi64(bytes), _mm256_set1_epi64x(15));
+                let mut matrix = zero;
+                for (bit, unit) in units.iter().enumerate() {
+                    let selected = _mm256_and_si256(values, _mm256_set1_epi64x(1 << bit));
+                    let mask = _mm256_sub_epi64(zero, selected);
+                    matrix = _mm256_xor_si256(matrix, _mm256_and_si256(*unit, mask));
+                }
+                for (sum, place) in sums.iter_mut().zip(place) {
+                    let matrix = _mm256_permutevar8x32_epi32(matrix, place);
+                    *sum = _mm256_xor_si256(
+                        *sum,
+                        _mm256_gf2p8affine_epi64_epi8(_mm256_loadu_si256(source), matrix, 0),
+                    );
+                    source = source.add(1);
+                }
             }
-            while at < count {
+            for &scalar in rest {
+                let matrix = _mm256_set1_epi64x(matrix_of(scalar & 0x0f) as i64);
                 sums[0] = _mm256_xor_si256(
                     sums[0],
-                    _mm256_gf2p8affine_epi64_epi8(
-                        _mm256_loadu_si256(source),
-                        broadcast(matrices.add(at)),
-                        0,
-                    ),
+                    _mm256_gf2p8affine_epi64_epi8(_mm256_loadu_si256(source), matrix, 0),
                 );
                 source = source.add(1);
-                at += 1;
             }
             let sum = _mm256_xor_si256(
                 _mm256_xor_si256(sums[0], sums[1]),
                 _mm256_xor_si256(sums[2], sums[3]),
             );
             _mm256_storeu_si256(target, sum);
+        }
+    }
+
+    /// The prepared broadcast matrix at `index`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn load_broadcast(matrices: *const [u8; 32], index: usize) -> __m256i {
+        // SAFETY: the caller passes an index inside the prepared block; the read is 32 bytes.
+        unsafe { _mm256_loadu_si256(matrices.add(index).cast::<__m256i>()) }
+    }
+
+    /// The weighted triangle sum of [`super::quadratic_form`] over 32-byte entries: `dim` values
+    /// and `dim * (dim + 1) / 2` entries in row-major order, with the prepared broadcast matrices
+    /// of the values.
+    ///
+    /// Eight rows are accumulated together. The entries of the eight rows that share a column `j`
+    /// are multiplied by the same prepared matrix of `values[j]`, which is read once for the
+    /// group, and each row's product is added into its own accumulator, so the rows do not wait
+    /// on one another. The entries of a row left of the shared columns, fewer than eight per row,
+    /// are accumulated one at a time before the group; after it, each finished row is multiplied
+    /// by the prepared matrix of its own weight and added to the accumulator. Rows left over
+    /// after the last complete group of eight are accumulated one at a time.
+    ///
+    /// No call and no panic path inside: see [`scale_xor`].
+    #[target_feature(enable = "avx2,gfni")]
+    pub(super) unsafe fn quadratic_form(
+        accu: *mut u8,
+        dim: usize,
+        triangle: *const u8,
+        matrices: *const [u8; 32],
+    ) {
+        // SAFETY: the caller checked that `triangle` holds one 32-byte entry per entry of the
+        // upper triangle of `dim` values, that `accu` is 32 bytes and that `matrices` holds `dim`
+        // broadcast matrices; every access below is inside them.
+        unsafe {
+            let zero = _mm256_setzero_si256();
+            let mut total = _mm256_loadu_si256(accu.cast::<__m256i>());
+            let mut i = 0usize;
+            let mut row_start = triangle;
+            while i + 8 <= dim {
+                // The start of each of the eight rows.
+                let mut rows = [triangle; 8];
+                let mut start = row_start;
+                for (r, row) in rows.iter_mut().enumerate() {
+                    *row = start;
+                    start = start.add((dim - (i + r)) * 32);
+                }
+                // The entries of each row before the shared columns, `j` from `i + r` to `i + 6`.
+                let mut acc = [zero; 8];
+                for (r, sum) in acc.iter_mut().enumerate() {
+                    let mut p = rows[r];
+                    let mut t = r;
+                    while t < 7 {
+                        let product = _mm256_gf2p8affine_epi64_epi8(
+                            _mm256_loadu_si256(p.cast::<__m256i>()),
+                            load_broadcast(matrices, i + t),
+                            0,
+                        );
+                        *sum = _mm256_xor_si256(*sum, product);
+                        p = p.add(32);
+                        t += 1;
+                    }
+                    rows[r] = p;
+                }
+                // The shared columns `j` from `i + 7` to `dim - 1`: one read of the multiplier for
+                // all eight rows.
+                let mut j = i + 7;
+                while j < dim {
+                    let matrix = load_broadcast(matrices, j);
+                    for (sum, row) in acc.iter_mut().zip(rows.iter_mut()) {
+                        let product = _mm256_gf2p8affine_epi64_epi8(
+                            _mm256_loadu_si256(row.cast::<__m256i>()),
+                            matrix,
+                            0,
+                        );
+                        *sum = _mm256_xor_si256(*sum, product);
+                        *row = row.add(32);
+                    }
+                    j += 1;
+                }
+                // Each finished row is scaled by its own weight and added to the total.
+                for (r, sum) in acc.iter().enumerate() {
+                    total = _mm256_xor_si256(
+                        total,
+                        _mm256_gf2p8affine_epi64_epi8(*sum, load_broadcast(matrices, i + r), 0),
+                    );
+                }
+                // `rows[7]` has advanced past the end of row `i + 7`, which is the start of row
+                // `i + 8`.
+                row_start = rows[7];
+                i += 8;
+            }
+            // Fewer than eight rows left: each row's entries are accumulated with four partial
+            // sums in rotation.
+            while i < dim {
+                let mut sums = [zero; 4];
+                let mut p = row_start;
+                let mut j = i;
+                while j + 4 <= dim {
+                    for (k, sum) in sums.iter_mut().enumerate() {
+                        let product = _mm256_gf2p8affine_epi64_epi8(
+                            _mm256_loadu_si256(p.add(k * 32).cast::<__m256i>()),
+                            load_broadcast(matrices, j + k),
+                            0,
+                        );
+                        *sum = _mm256_xor_si256(*sum, product);
+                    }
+                    p = p.add(4 * 32);
+                    j += 4;
+                }
+                let mut sum = _mm256_xor_si256(
+                    _mm256_xor_si256(sums[0], sums[1]),
+                    _mm256_xor_si256(sums[2], sums[3]),
+                );
+                while j < dim {
+                    let product = _mm256_gf2p8affine_epi64_epi8(
+                        _mm256_loadu_si256(p.cast::<__m256i>()),
+                        load_broadcast(matrices, j),
+                        0,
+                    );
+                    sum = _mm256_xor_si256(sum, product);
+                    p = p.add(32);
+                    j += 1;
+                }
+                total = _mm256_xor_si256(
+                    total,
+                    _mm256_gf2p8affine_epi64_epi8(sum, load_broadcast(matrices, i), 0),
+                );
+                row_start = p;
+                i += 1;
+            }
+            _mm256_storeu_si256(accu.cast::<__m256i>(), total);
         }
     }
 
@@ -1383,6 +1637,119 @@ mod vector {
         }
     }
 
+    /// The operator that maps a byte with a GF(16) element in its low nibble to row `row` of that
+    /// element's multiplication matrix.
+    ///
+    /// Row `row` of the matrix of `s` has bit `c` equal to bit `row` of `s * 2^c`, which is linear
+    /// in the bits of `s`; the `8x8` affine operand puts the coefficient of input bit `j` of output
+    /// bit `c` at bit `8 * (7 - c) + j`. The high nibble of the input is ignored and the output has
+    /// its high nibble zero.
+    const fn row_operator(row: usize) -> u64 {
+        let mut operator = 0u64;
+        let mut output = 0;
+        while output < 4 {
+            let mut mask = 0u64;
+            let mut input = 0;
+            while input < 4 {
+                let coefficient = (mul(1 << output, 1 << input) >> row) & 1;
+                mask |= (coefficient as u64) << input;
+                input += 1;
+            }
+            operator |= mask << (8 * (7 - output));
+            output += 1;
+        }
+        operator
+    }
+
+    /// The row operators for the four rows in the lane order of [`four_matrices`]: row 3 in lane
+    /// 0 down to row 0 in lane 3, so that the bytes of a lane read row 3 to row 0.
+    const ROW_OPERATORS: [u64; 4] = [
+        row_operator(3),
+        row_operator(2),
+        row_operator(1),
+        row_operator(0),
+    ];
+
+    /// The matrices of four scalars in one register, one per 64-bit lane, as [`matrices`] builds
+    /// them.
+    ///
+    /// Input bit `b` of a scalar contributes `2^b` to the matrix, so the four rows of the matrix
+    /// are linear functions of the scalar's bits: one affine with the four row operators computes
+    /// a row of each scalar's matrix in every byte of its lane, and a byte transpose turns the
+    /// rows of the four scalars into one matrix per lane. The shift left by four bits makes the
+    /// high-nibble rows and the shift left by 32 bits puts the low-nibble rows in the high half of
+    /// the lane. Every step is arithmetic or a fixed permutation of the bytes.
+    #[target_feature(enable = "avx2,gfni")]
+    #[inline]
+    unsafe fn four_matrices(block: [u8; 4]) -> __m256i {
+        let words = _mm256_set1_epi32(u32::from_le_bytes(block) as i32);
+        let operators = _mm256_setr_epi64x(
+            ROW_OPERATORS[0] as i64,
+            ROW_OPERATORS[1] as i64,
+            ROW_OPERATORS[2] as i64,
+            ROW_OPERATORS[3] as i64,
+        );
+        let rows = _mm256_gf2p8affine_epi64_epi8(words, operators, 0);
+        // Lane `l` holds the row of each of the four scalars in bytes 0..4; pair the two lanes of
+        // each 128-bit half into four 16-bit row pairs, swap the halves, and interleave the pairs
+        // into the four column bytes of each scalar. The upper half of the result is not used.
+        let pairs = _mm256_shuffle_epi8(
+            rows,
+            _mm256_setr_epi8(
+                0, 8, 1, 9, 2, 10, 3, 11, -1, -1, -1, -1, -1, -1, -1, -1, 0, 8, 1, 9, 2, 10, 3, 11,
+                -1, -1, -1, -1, -1, -1, -1, -1,
+            ),
+        );
+        let swapped = _mm256_permute2x128_si256::<0x01>(pairs, pairs);
+        let mixed = _mm256_unpacklo_epi16(pairs, swapped);
+        let columns = _mm256_cvtepu32_epi64(_mm256_castsi256_si128(mixed));
+        let high = _mm256_slli_epi64::<4>(columns);
+        let upper = _mm256_slli_epi64::<32>(columns);
+        _mm256_or_si256(high, upper)
+    }
+
+    /// The matrices of eight scalars in two registers, the first four in the first and the last
+    /// four in the second, in the same lane order as [`four_matrices`].
+    ///
+    /// A 64-bit lane holds eight bytes, so one affine with the row operators computes a row of
+    /// all eight matrices in every lane, and a byte transpose turns the four rows into eight
+    /// dwords; the two halves of the transpose are then expanded to the two matrix registers.
+    #[target_feature(enable = "avx2,gfni")]
+    #[inline]
+    unsafe fn eight_matrices(block: [u8; 8]) -> (__m256i, __m256i) {
+        let words = _mm256_set1_epi64x(u64::from_le_bytes(block) as i64);
+        let operators = _mm256_setr_epi64x(
+            ROW_OPERATORS[0] as i64,
+            ROW_OPERATORS[1] as i64,
+            ROW_OPERATORS[2] as i64,
+            ROW_OPERATORS[3] as i64,
+        );
+        let rows = _mm256_gf2p8affine_epi64_epi8(words, operators, 0);
+        // Pair the two rows of each 128-bit half into 16-bit words for each scalar: the low half
+        // holds the (row 3, row 2) pairs of all eight scalars and the high half the (row 1, row 0)
+        // pairs, both in scalar order.
+        let pairs = _mm256_shuffle_epi8(
+            rows,
+            _mm256_setr_epi8(
+                0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15, 0, 8, 1, 9, 2, 10, 3, 11, 4,
+                12, 5, 13, 6, 14, 7, 15,
+            ),
+        );
+        let low = _mm256_castsi256_si128(pairs);
+        let high = _mm256_extracti128_si256::<1>(pairs);
+        let first = _mm256_cvtepu32_epi64(_mm_unpacklo_epi16(low, high));
+        let second = _mm256_cvtepu32_epi64(_mm_unpackhi_epi16(low, high));
+        let first = _mm256_or_si256(
+            _mm256_slli_epi64::<4>(first),
+            _mm256_slli_epi64::<32>(first),
+        );
+        let second = _mm256_or_si256(
+            _mm256_slli_epi64::<4>(second),
+            _mm256_slli_epi64::<32>(second),
+        );
+        (first, second)
+    }
+
     /// The matrices of [`matrix_of`] for four elements at a time, written to `out`, which has
     /// exactly one matrix per element of `scalars`: a matrix that `out` does not hold is not
     /// written, and one that is left over is left as it is.
@@ -1392,27 +1759,55 @@ mod vector {
     /// lane mask of a bit is `0 - bit`, which is all ones for a set bit, so the selection stays
     /// arithmetic.
     #[target_feature(enable = "avx2,gfni")]
-    pub(super) unsafe fn matrices(scalars: &[u8], out: &mut [[u8; 8]]) {
-        // SAFETY: `available` was checked by the caller, which is all the intrinsics need; the
-        // blocks below are the chunks of `scalars` and `out` of the same size.
+    pub(super) unsafe fn matrices(scalars: &[u8], out: *mut [u8; 8]) {
+        // SAFETY: `available` was checked by the caller, which is all the intrinsics need; `out`
+        // points to `scalars.len()` contiguous writable `[u8; 8]` slots, which may be
+        // uninitialised, and every store below writes within that range.
         unsafe {
-            let zero = _mm256_setzero_si256();
             let (blocks, rest) = scalars.as_chunks::<4>();
-            let (lanes, tail) = out.as_chunks_mut::<4>();
-            for (block, lane) in blocks.iter().zip(lanes) {
-                let bytes = _mm_cvtsi32_si128(u32::from_le_bytes(*block) as i32);
-                let values = _mm256_and_si256(_mm256_cvtepu8_epi64(bytes), _mm256_set1_epi64x(15));
-                let mut matrix = zero;
-                for (bit, unit) in UNIT.iter().enumerate() {
-                    let selected = _mm256_and_si256(values, _mm256_set1_epi64x(1 << bit));
-                    let mask = _mm256_sub_epi64(zero, selected);
-                    let unit = _mm256_set1_epi64x(*unit as i64);
-                    matrix = _mm256_xor_si256(matrix, _mm256_and_si256(unit, mask));
-                }
-                _mm256_storeu_si256(lane.as_mut_ptr().cast::<__m256i>(), matrix);
+            let mut at = 0usize;
+            for block in blocks {
+                _mm256_storeu_si256(out.add(at).cast::<__m256i>(), four_matrices(*block));
+                at += 4;
             }
-            for (&scalar, target) in rest.iter().zip(tail.iter_mut()) {
-                *target = matrix_of(scalar & 0x0f).to_le_bytes();
+            for &scalar in rest {
+                out.add(at).write(matrix_of(scalar & 0x0f).to_le_bytes());
+                at += 1;
+            }
+        }
+    }
+
+    /// The matrices of [`super::quadratic_form`], each copied into every 64-bit lane: slot `i` of
+    /// `out` is the matrix of `scalars[i]` in all four lanes, so the affine instruction can read
+    /// it as a 256-bit operand without broadcasting it again for every term.
+    #[target_feature(enable = "avx2,gfni")]
+    pub(super) unsafe fn broadcast_matrices(scalars: &[u8], out: *mut [u8; 32]) {
+        // SAFETY: `available` was checked by the caller; `out` points to `scalars.len()`
+        // contiguous writable `[u8; 32]` slots, which may be uninitialised, and every store below
+        // writes within that range.
+        unsafe {
+            let place = [
+                _mm256_setr_epi32(0, 1, 0, 1, 0, 1, 0, 1),
+                _mm256_setr_epi32(2, 3, 2, 3, 2, 3, 2, 3),
+                _mm256_setr_epi32(4, 5, 4, 5, 4, 5, 4, 5),
+                _mm256_setr_epi32(6, 7, 6, 7, 6, 7, 6, 7),
+            ];
+            let (blocks, rest) = scalars.as_chunks::<4>();
+            let mut at = 0usize;
+            for block in blocks {
+                let matrix = four_matrices(*block);
+                for lane in place {
+                    _mm256_storeu_si256(
+                        out.add(at).cast::<__m256i>(),
+                        _mm256_permutevar8x32_epi32(matrix, lane),
+                    );
+                    at += 1;
+                }
+            }
+            for &scalar in rest {
+                let matrix = _mm256_set1_epi64x(matrix_of(scalar & 0x0f) as i64);
+                _mm256_storeu_si256(out.add(at).cast::<__m256i>(), matrix);
+                at += 1;
             }
         }
     }
@@ -1673,25 +2068,6 @@ mod vector {
         _mm_cvtsi128_si32(total) as u8
     }
 
-    /// The product of the normalised pivot row, given as its two nibbles `low` and `high`, each
-    /// masked into the low nibble, with the factor of a row: the two nibble products reduced back
-    /// into place and OR-ed, since their bits do not overlap.
-    #[target_feature(enable = "avx2,gfni")]
-    #[inline]
-    unsafe fn clear_product(
-        low: __m256i,
-        high: __m256i,
-        factor: u8,
-        reduce_low: __m256i,
-        reduce_high: __m256i,
-    ) -> __m256i {
-        let factor = _mm256_set1_epi8(factor as i8);
-        _mm256_or_si256(
-            _mm256_gf2p8affine_epi64_epi8(_mm256_gf2p8mul_epi8(low, factor), reduce_low, 0),
-            _mm256_gf2p8affine_epi64_epi8(_mm256_gf2p8mul_epi8(high, factor), reduce_high, 0),
-        )
-    }
-
     /// One group of eight rows of the elimination's gather: the entries of [`eliminate`]'s
     /// column, read eight rows at a time, give the fold masks and the factors of the rows, which
     /// are written; the masked right-hand sides are added into `sides` and the masked rows into
@@ -1798,7 +2174,6 @@ mod vector {
             );
             let low_mask = _mm256_set1_epi8(0x0f);
             let reduce_low = _mm256_set1_epi64x(REDUCE_LOW as i64);
-            let reduce_high = _mm256_set1_epi64x(REDUCE_HIGH as i64);
             let square = _mm256_set1_epi64x(FROBENIUS[1] as i64);
             let fourth_power = _mm256_set1_epi64x(FROBENIUS[2] as i64);
             let eighth_power = _mm256_set1_epi64x(FROBENIUS[3] as i64);
@@ -1809,6 +2184,14 @@ mod vector {
             );
             // The first byte of a vector in every byte, for the carry between groups.
             let eight_rows = _mm256_set1_epi32(8 * 32);
+            // The lanes of the prepared matrices as 32-bit words; a permute copies the two words
+            // of one matrix into all four 64-bit lanes of its register.
+            let place = [
+                _mm256_setr_epi32(0, 1, 0, 1, 0, 1, 0, 1),
+                _mm256_setr_epi32(2, 3, 2, 3, 2, 3, 2, 3),
+                _mm256_setr_epi32(4, 5, 4, 5, 4, 5, 4, 5),
+                _mm256_setr_epi32(6, 7, 6, 7, 6, 7, 6, 7),
+            ];
             let mut nonsingular = 1u8;
 
             for col in 0..count {
@@ -1871,12 +2254,13 @@ mod vector {
                 let mut tail = 0u8;
                 while row < count {
                     let value = entry(row);
-                    *masks.add(row) = blank.wrapping_neg();
+                    let mask = blank.wrapping_neg();
+                    *masks.add(row) = mask;
                     *factors.add(row) = value;
-                    tail ^= *b.add(row) & *masks.add(row);
+                    tail ^= *b.add(row) & mask;
                     let masked = _mm256_and_si256(
                         _mm256_loadu_si256(rows.add(row * 32).cast()),
-                        _mm256_set1_epi8(*masks.add(row) as i8),
+                        _mm256_set1_epi8(mask as i8),
                     );
                     sum0 = _mm256_xor_si256(sum0, masked);
                     blank &= is_nonzero(value) ^ 1;
@@ -1932,12 +2316,10 @@ mod vector {
                     reduce_low,
                     0,
                 );
-                // The two nibbles of the stored row: the clear below uses the two values as they
-                // are, in the low nibble.
-                _mm256_storeu_si256(
-                    pivot,
-                    _mm256_or_si256(normal_low, _mm256_slli_epi64::<4>(normal_high)),
-                );
+                // The packed normalised pivot row, written below and used to clear the rows under
+                // it.
+                let normalized = _mm256_or_si256(normal_low, _mm256_slli_epi64::<4>(normal_high));
+                _mm256_storeu_si256(pivot, normalized);
                 let scaled = _mm256_gf2p8affine_epi64_epi8(
                     _mm256_gf2p8mul_epi8(_mm256_set1_epi8(*b.add(col) as i8), inverse),
                     reduce_low,
@@ -1946,51 +2328,125 @@ mod vector {
                 *b.add(col) = _mm256_extract_epi8::<0>(scaled) as u8;
 
                 // Clear the column below the pivot: the factor of each row is its entry, read
-                // before the fold, and the normalised pivot row is the one vector, split into its
-                // two nibbles once per column. A row then costs the product of each nibble with
-                // the factor, two `gf2p8mul` and two reductions, and the load, the XOR and the
-                // store; no matrix of the factor is prepared.
+                // before the fold, and the normalised pivot row is one packed vector. The
+                // multipliers of four factors are built together by arithmetic in one register
+                // and permuted into place, so a row costs one affine rather than a product of
+                // each nibble; no table is read at an address that depends on the factor.
                 let mut row = col + 1;
-                while row + 4 <= count {
+                // Two groups of four rows per iteration: the two matrix constructions are
+                // independent, so the processor overlaps their dependency chains.
+                while row + 8 <= count {
+                    let bytes = factors.add(row).cast::<[u8; 8]>().read_unaligned();
+                    let (matrices0, matrices1) = eight_matrices(bytes);
+                    let target = rows.add(row * 32).cast::<__m256i>();
+                    let a0 = _mm256_xor_si256(
+                        _mm256_loadu_si256(target),
+                        _mm256_gf2p8affine_epi64_epi8(
+                            normalized,
+                            _mm256_permutevar8x32_epi32(matrices0, place[0]),
+                            0,
+                        ),
+                    );
+                    let b0 = _mm256_xor_si256(
+                        _mm256_loadu_si256(target.add(1)),
+                        _mm256_gf2p8affine_epi64_epi8(
+                            normalized,
+                            _mm256_permutevar8x32_epi32(matrices0, place[1]),
+                            0,
+                        ),
+                    );
+                    let c0 = _mm256_xor_si256(
+                        _mm256_loadu_si256(target.add(2)),
+                        _mm256_gf2p8affine_epi64_epi8(
+                            normalized,
+                            _mm256_permutevar8x32_epi32(matrices0, place[2]),
+                            0,
+                        ),
+                    );
+                    let d0 = _mm256_xor_si256(
+                        _mm256_loadu_si256(target.add(3)),
+                        _mm256_gf2p8affine_epi64_epi8(
+                            normalized,
+                            _mm256_permutevar8x32_epi32(matrices0, place[3]),
+                            0,
+                        ),
+                    );
+                    let a1 = _mm256_xor_si256(
+                        _mm256_loadu_si256(target.add(4)),
+                        _mm256_gf2p8affine_epi64_epi8(
+                            normalized,
+                            _mm256_permutevar8x32_epi32(matrices1, place[0]),
+                            0,
+                        ),
+                    );
+                    let b1 = _mm256_xor_si256(
+                        _mm256_loadu_si256(target.add(5)),
+                        _mm256_gf2p8affine_epi64_epi8(
+                            normalized,
+                            _mm256_permutevar8x32_epi32(matrices1, place[1]),
+                            0,
+                        ),
+                    );
+                    let c1 = _mm256_xor_si256(
+                        _mm256_loadu_si256(target.add(6)),
+                        _mm256_gf2p8affine_epi64_epi8(
+                            normalized,
+                            _mm256_permutevar8x32_epi32(matrices1, place[2]),
+                            0,
+                        ),
+                    );
+                    let d1 = _mm256_xor_si256(
+                        _mm256_loadu_si256(target.add(7)),
+                        _mm256_gf2p8affine_epi64_epi8(
+                            normalized,
+                            _mm256_permutevar8x32_epi32(matrices1, place[3]),
+                            0,
+                        ),
+                    );
+                    _mm256_storeu_si256(target, a0);
+                    _mm256_storeu_si256(target.add(1), b0);
+                    _mm256_storeu_si256(target.add(2), c0);
+                    _mm256_storeu_si256(target.add(3), d0);
+                    _mm256_storeu_si256(target.add(4), a1);
+                    _mm256_storeu_si256(target.add(5), b1);
+                    _mm256_storeu_si256(target.add(6), c1);
+                    _mm256_storeu_si256(target.add(7), d1);
+                    row += 8;
+                }
+                if row + 4 <= count {
+                    let bytes = factors.add(row).cast::<[u8; 4]>().read_unaligned();
+                    let matrices = four_matrices(bytes);
                     let target = rows.add(row * 32).cast::<__m256i>();
                     let a = _mm256_xor_si256(
                         _mm256_loadu_si256(target),
-                        clear_product(
-                            normal_low,
-                            normal_high,
-                            *factors.add(row),
-                            reduce_low,
-                            reduce_high,
+                        _mm256_gf2p8affine_epi64_epi8(
+                            normalized,
+                            _mm256_permutevar8x32_epi32(matrices, place[0]),
+                            0,
                         ),
                     );
                     let b = _mm256_xor_si256(
                         _mm256_loadu_si256(target.add(1)),
-                        clear_product(
-                            normal_low,
-                            normal_high,
-                            *factors.add(row + 1),
-                            reduce_low,
-                            reduce_high,
+                        _mm256_gf2p8affine_epi64_epi8(
+                            normalized,
+                            _mm256_permutevar8x32_epi32(matrices, place[1]),
+                            0,
                         ),
                     );
                     let c = _mm256_xor_si256(
                         _mm256_loadu_si256(target.add(2)),
-                        clear_product(
-                            normal_low,
-                            normal_high,
-                            *factors.add(row + 2),
-                            reduce_low,
-                            reduce_high,
+                        _mm256_gf2p8affine_epi64_epi8(
+                            normalized,
+                            _mm256_permutevar8x32_epi32(matrices, place[2]),
+                            0,
                         ),
                     );
                     let d = _mm256_xor_si256(
                         _mm256_loadu_si256(target.add(3)),
-                        clear_product(
-                            normal_low,
-                            normal_high,
-                            *factors.add(row + 3),
-                            reduce_low,
-                            reduce_high,
+                        _mm256_gf2p8affine_epi64_epi8(
+                            normalized,
+                            _mm256_permutevar8x32_epi32(matrices, place[3]),
+                            0,
                         ),
                     );
                     _mm256_storeu_si256(target, a);
@@ -1999,48 +2455,79 @@ mod vector {
                     _mm256_storeu_si256(target.add(3), d);
                     row += 4;
                 }
-                while row < count {
+                // The last fewer than four rows: build all their matrices together the same way,
+                // with a zero factor for the lanes that are not used, and apply only those rows.
+                let remaining = count - row;
+                if remaining > 0 {
+                    let mut bytes = [0u8; 4];
+                    bytes[0] = *factors.add(row);
+                    if remaining > 1 {
+                        bytes[1] = *factors.add(row + 1);
+                    }
+                    if remaining > 2 {
+                        bytes[2] = *factors.add(row + 2);
+                    }
+                    let matrices = four_matrices(bytes);
                     let target = rows.add(row * 32).cast::<__m256i>();
-                    _mm256_storeu_si256(
-                        target,
-                        _mm256_xor_si256(
-                            _mm256_loadu_si256(target),
-                            clear_product(
-                                normal_low,
-                                normal_high,
-                                *factors.add(row),
-                                reduce_low,
-                                reduce_high,
-                            ),
+                    let first = _mm256_xor_si256(
+                        _mm256_loadu_si256(target),
+                        _mm256_gf2p8affine_epi64_epi8(
+                            normalized,
+                            _mm256_permutevar8x32_epi32(matrices, place[0]),
+                            0,
                         ),
                     );
-                    row += 1;
+                    _mm256_storeu_si256(target, first);
+                    if remaining > 1 {
+                        let second = _mm256_xor_si256(
+                            _mm256_loadu_si256(target.add(1)),
+                            _mm256_gf2p8affine_epi64_epi8(
+                                normalized,
+                                _mm256_permutevar8x32_epi32(matrices, place[1]),
+                                0,
+                            ),
+                        );
+                        _mm256_storeu_si256(target.add(1), second);
+                    }
+                    if remaining > 2 {
+                        let third = _mm256_xor_si256(
+                            _mm256_loadu_si256(target.add(2)),
+                            _mm256_gf2p8affine_epi64_epi8(
+                                normalized,
+                                _mm256_permutevar8x32_epi32(matrices, place[2]),
+                                0,
+                            ),
+                        );
+                        _mm256_storeu_si256(target.add(2), third);
+                    }
                 }
 
                 // The right-hand side below the pivot, one element per byte: a product of two
-                // nibbles, which one `gf2p8mul` and one reduction cover. Blocks of 32 elements run
-                // from the pivot row down, the last one ending at the last row, so that no column
-                // is left with a run of scalar products; the elements outside a block's rows keep
-                // their value.
+                // nibbles, which one `gf2p8mul` and one reduction cover. Complete blocks of 32
+                // elements need no masking; the last, shorter block ends at the last row, with
+                // the lanes before the pivot row keeping their value. The factors were written by
+                // the gather with their high nibble clear, and only the lanes of the last block
+                // from the pivot row down are read back into the answer.
                 let mut start = col + 1;
-                loop {
-                    let stop = (start + 32).min(count);
-                    // The block of 32 that ends at `stop`. It begins before `start` only when
-                    // fewer than 32 rows remain, and those lanes are left alone.
-                    let load = stop - 32;
-                    let at = _mm256_add_epi8(indices, _mm256_set1_epi8(load as i8));
-                    let inside = _mm256_and_si256(
-                        _mm256_cmpgt_epi8(at, _mm256_set1_epi8(start as i8 - 1)),
-                        _mm256_cmpgt_epi8(_mm256_set1_epi8(stop as i8), at),
-                    );
+                while start + 32 <= count {
                     let product = _mm256_gf2p8affine_epi64_epi8(
-                        _mm256_gf2p8mul_epi8(
-                            _mm256_and_si256(
-                                _mm256_loadu_si256(factors.add(load).cast()),
-                                low_mask,
-                            ),
-                            scaled,
-                        ),
+                        _mm256_gf2p8mul_epi8(_mm256_loadu_si256(factors.add(start).cast()), scaled),
+                        reduce_low,
+                        0,
+                    );
+                    let target = b.add(start).cast::<__m256i>();
+                    _mm256_storeu_si256(
+                        target,
+                        _mm256_xor_si256(_mm256_loadu_si256(target), product),
+                    );
+                    start += 32;
+                }
+                if start < count {
+                    let load = count - 32;
+                    let at = _mm256_add_epi8(indices, _mm256_set1_epi8(load as i8));
+                    let inside = _mm256_cmpgt_epi8(at, _mm256_set1_epi8(start as i8 - 1));
+                    let product = _mm256_gf2p8affine_epi64_epi8(
+                        _mm256_gf2p8mul_epi8(_mm256_loadu_si256(factors.add(load).cast()), scaled),
                         reduce_low,
                         0,
                     );
@@ -2049,10 +2536,6 @@ mod vector {
                         b.add(load).cast(),
                         _mm256_blendv_epi8(target, _mm256_xor_si256(target, product), inside),
                     );
-                    if stop == count {
-                        break;
-                    }
-                    start = stop;
                 }
             }
             nonsingular
@@ -2298,11 +2781,16 @@ mod vector {
                 .iter()
                 .zip(vectors.as_chunks::<256>().0)
             {
-                for ((sum, &value), vector) in
-                    sums.iter_mut().zip(octet).zip(chunk.as_chunks::<32>().0)
-                {
-                    let vector = _mm256_loadu_si256(vector.as_ptr().cast::<__m256i>());
-                    let matrix = broadcast(table.add(value as usize));
+                // One 64-bit load for all eight multipliers, then shifts, instead of eight
+                // separate byte loads competing for the load ports with the coefficient vectors.
+                let word = u64::from_le_bytes(*octet);
+                let blocks = chunk.as_ptr().cast::<__m256i>();
+                for (lane, sum) in sums.iter_mut().enumerate() {
+                    let value = ((word >> (lane * 8)) & 0xff) as usize;
+                    // SAFETY: `chunk` is 256 bytes, so each of the eight 32-byte loads is inside
+                    // it.
+                    let vector = _mm256_loadu_si256(blocks.add(lane));
+                    let matrix = broadcast(table.add(value));
                     *sum = _mm256_xor_si256(*sum, _mm256_gf2p8affine_epi64_epi8(vector, matrix, 0));
                 }
             }
@@ -2796,7 +3284,6 @@ mod tests {
         out
     }
 
-    #[cfg(target_arch = "x86_64")]
     fn expected(byte: u8, scalar: u8) -> u8 {
         mul(byte & 0x0f, scalar) | (mul(byte >> 4, scalar) << 4)
     }
@@ -3014,6 +3501,145 @@ mod tests {
     #[should_panic(expected = "one vector per scalar")]
     fn madd_run_refuses_a_short_run() {
         madd_run(&mut [0u8; 4], &[1, 1], &[0u8; 7]);
+    }
+
+    #[test]
+    fn quadratic_form_agrees_with_every_triangle_term() {
+        let mut next = stream(0x3141_5926_5358_9793);
+        for length in [1usize, 7, 32] {
+            for dim in [0usize, 1, 2, 3, 4, 7, 8, 9, 16, 17, 96, 128] {
+                // Values above 15 are reduced to their low nibble like everywhere else.
+                let values: Vec<u8> = (0..dim).map(|_| next()).collect();
+                let entries = dim * (dim + 1) / 2;
+                let triangle: Vec<u8> = (0..entries * length).map(|_| next()).collect();
+                let start: Vec<u8> = (0..length).map(|_| next()).collect();
+                let mut expected = start.clone();
+                for i in 0..dim {
+                    for j in i..dim {
+                        let at = i * (2 * dim - i + 1) / 2 + (j - i);
+                        let scalar = mul(values[i], values[j]);
+                        for (target, &byte) in
+                            expected.iter_mut().zip(&triangle[at * length..][..length])
+                        {
+                            *target ^= mul(byte & 0x0f, scalar) | (mul(byte >> 4, scalar) << 4);
+                        }
+                    }
+                }
+                let mut actual = start;
+                quadratic_form(&mut actual, &values, &triangle);
+                assert_eq!(actual, expected, "length {length} dim {dim}");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "one vector per triangle entry")]
+    fn quadratic_form_refuses_a_short_triangle() {
+        quadratic_form(&mut [0u8; 32], &[1, 2], &[0u8; 32]);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-empty")]
+    fn quadratic_form_refuses_an_empty_accumulator() {
+        quadratic_form(&mut [], &[1], &[]);
+    }
+
+    // Public scalar parameters are bytes, but a GF(16) element is only the low nibble. Every
+    // entry point must canonicalise a high nibble the same way on every vector kernel and length,
+    // including the short `gf2p8mul` path where an unmasked byte would be a GF(2^8) multiplier.
+    #[test]
+    fn arbitrary_scalar_bytes_reduce_to_their_low_nibble_on_every_path() {
+        let mut next = stream(0x0f1e_2d3c_4b5a_6978);
+        let all: Vec<u8> = (0..=255u8).collect();
+        for length in [1usize, 7, 8, 17, 31, 32, 33, 64, 100, 127, 128, 129, 160] {
+            for count in [0usize, 1, 2, 5, 33] {
+                let start: Vec<u8> = (0..length).map(|_| next()).collect();
+                let scalars: Vec<u8> = (0..count).map(|i| all[(i * 37 + 0xa5) & 0xff]).collect();
+                let vectors: Vec<u8> = (0..count * length).map(|_| next()).collect();
+                let mut reference = start.clone();
+                for (scalar, term) in scalars.iter().zip(vectors.chunks_exact(length)) {
+                    for (target, value) in reference.iter_mut().zip(term) {
+                        *target ^= nibbles(*value, *scalar);
+                    }
+                }
+
+                let mut actual = start.clone();
+                madd_run(&mut actual, &scalars, &vectors);
+                assert_eq!(actual, reference, "madd_run length {length} count {count}");
+
+                let mut actual = start.clone();
+                madd_run_public(&mut actual, &scalars, &vectors);
+                assert_eq!(
+                    actual, reference,
+                    "madd_run_public length {length} count {count}"
+                );
+
+                let mut actual = start;
+                bucketed_madd_run(&mut actual, &scalars, &vectors);
+                assert_eq!(actual, reference, "bucketed length {length} count {count}");
+            }
+
+            let values: Vec<u8> = (0..length).map(|_| next()).collect();
+            for scalar in [0x00u8, 0x10, 0x1f, 0xab, 0xf0, 0xff] {
+                let mut accu = values.clone();
+                madd(&mut accu, &values, scalar);
+                let mut canonical = values.clone();
+                madd(&mut canonical, &values, scalar & 0x0f);
+                assert_eq!(accu, canonical, "madd length {length} scalar {scalar:#x}");
+
+                let mut scaled = values.clone();
+                mul_scalar(&mut scaled, scalar);
+                let mut scaled_canonical = values.clone();
+                mul_scalar(&mut scaled_canonical, scalar & 0x0f);
+                assert_eq!(
+                    scaled, scaled_canonical,
+                    "mul_scalar length {length} scalar {scalar:#x}"
+                );
+
+                let mut out = vec![0x5au8; length];
+                scale_values(&mut out, &values, scalar);
+                let mut out_canonical = vec![0x5au8; length];
+                scale_values(&mut out_canonical, &values, scalar & 0x0f);
+                assert_eq!(
+                    out, out_canonical,
+                    "scale_values length {length} scalar {scalar:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn madd_each_reduces_arbitrary_scalar_bytes() {
+        fn check<const ROW: usize>() {
+            let mut next = stream(0x1111_2222_3333_4444 ^ ROW as u64);
+            let source: Vec<u8> = (0..ROW).map(|_| next()).collect();
+            let scalars: Vec<u8> = (0..17).map(|i| (i * 29 + 0x80) as u8).collect();
+            let mut targets: Vec<[u8; ROW]> = (0..scalars.len())
+                .map(|_| {
+                    (0..ROW)
+                        .map(|_| next())
+                        .collect::<Vec<u8>>()
+                        .try_into()
+                        .unwrap()
+                })
+                .collect();
+            let expected: Vec<Vec<u8>> = targets
+                .iter()
+                .zip(&scalars)
+                .map(|(row, &scalar)| {
+                    row.iter()
+                        .zip(&source)
+                        .map(|(target, value)| *target ^ nibbles(*value, scalar))
+                        .collect()
+                })
+                .collect();
+            madd_each::<ROW>(&mut targets, &source, &scalars);
+            let actual: Vec<Vec<u8>> = targets.iter().map(|row| row.to_vec()).collect();
+            assert_eq!(actual, expected, "ROW {ROW}");
+        }
+        check::<48>();
+        check::<128>();
+        check::<160>();
     }
 
     #[test]
@@ -3279,6 +3905,7 @@ mod tests {
     }
     /// The matrix the kernel builds from a constant on the vector units, against the one the
     /// compile-time path builds, in every lane.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn the_constant_matrix_is_the_matrix_in_every_lane() {
         if !vector::available() {
@@ -3299,6 +3926,7 @@ mod tests {
     /// The vector back substitution, called directly so that the dispatch of the public entry
     /// point cannot hide it, against the textbook substitution on triangular systems of every
     /// shape the solver meets.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     #[allow(clippy::needless_range_loop)] // the textbook substitution is written by indices
     fn the_vector_back_substitution_agrees_with_the_textbook() {

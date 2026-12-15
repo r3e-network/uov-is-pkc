@@ -44,6 +44,9 @@ assert!(!verify(&public_key, b"another message", &signature));
 secret key, the message and the 16-byte salt. Neither reads a random source, so every vector in the
 test suite is reproducible. **In production both the seed and the salt must come from a
 cryptographically secure random source**, and the salt must be freshly drawn for every signature.
+The salt is not secret — it is carried in the signature — and freshness is the caller's contract;
+the API does not enforce it, and repeating the same key, message and salt reproduces the same
+signature deterministically.
 
 ### Verifying many signatures under one key
 
@@ -101,12 +104,15 @@ cargo test          # debug: overflow and underflow trap here instead of wrappin
 ```
 
 The crate needs Rust 1.89 or later: the GFNI and AES intrinsics it uses were stabilised in that
-release. Nothing has to be enabled at build time; AVX2, GFNI and VAES are detected at run time and
-the crate falls back to table lookups and the portable AES implementation without them.
+release. Nothing has to be enabled at build time; AVX2, GFNI, VAES and PCLMULQDQ are detected
+independently at run time, and each kernel has a fallback when its feature set is absent: GF(16)
+multiplication falls back to branch-free portable arithmetic and the keystream falls back to the
+portable AES implementation.
 
 The crate produces three artefacts: an `rlib` for Rust callers, a `cdylib` for dynamic linking, and a
-`staticlib` for embedding. On Linux that is `libuov_is_pkc.so` and `libuov_is_pkc.a`; on Windows,
-`uov_is_pkc.dll` and `uov_is_pkc.lib`.
+`staticlib` for embedding. On Linux the dynamic and static libraries are `libuov_is_pkc.so` and
+`libuov_is_pkc.a`; on Windows they are `uov_is_pkc.dll` with import library `uov_is_pkc.dll.lib`,
+and `uov_is_pkc.lib` for static linking.
 
 On Windows, build the DLL with an MSVC-hosted toolchain (`x86_64-pc-windows-msvc`). The
 `x86_64-pc-windows-gnullvm` target links the DLL against `libunwind.dll`, which is not on the
@@ -122,25 +128,32 @@ that lands on a slower core reports more.
 
 | Operation | µs/op |
 |---|---:|
-| `keypair_from_seed` | 230 |
-| `PublicKey::expand` | 16.5 |
-| `publicmap::evaluate` | 6.5 |
-| `sign` | 19 |
-| `verify` (end to end) | 16 |
-| `verify_expanded` | 7.0 |
+| `keypair_from_seed` | 231 |
+| `PublicKey::expand` | 11.8 |
+| `publicmap::evaluate` | 3.6 |
+| `sign` | 6.5 |
+| `verify` (end to end) | 12.7 |
+| `verify_expanded` | 4.2 |
 
-Half of verification is regenerating the public map from the seed, so amortising the expansion across
-a batch is a 2.3× win. Four things carry the rest:
+Regenerating the public map from the seed is about two thirds of one-shot verification, so
+amortising the expansion across a batch is a roughly 3.0× win. These choices carry the cost:
 
 - **No heap on the verification path.** The expanded map is 412,160 bytes, and a verifier that
   allocated it on every call would hand the block back to the allocator afterwards. When the next
   call could not reuse the same block — which is the normal condition inside a node, where other
   allocations fall between two verifications — the allocator returned the pages to the operating
   system and had to commit them again, and on Windows that round trip cost up to three times the
-  arithmetic of the whole verification. `verify` now runs the expansion through a fixed 16 KiB stack
-  window and consumes each window's coefficients before generating the next, so it is also faster
-  than before in the best case. `tests/allocations.rs` installs a counting allocator and asserts
-  that neither `verify` nor `uov_is_pkc_verify` allocates.
+  arithmetic of the whole verification. `verify` streams the keystream without materialising the
+  expansion: with VAES each 256-byte group of encrypted blocks is multiplied into the accumulator
+  directly from the encryption registers, and the portable path runs the same coefficients through
+  a fixed 16 KiB stack window, so one-shot verification allocates nothing on either path and the
+  fused path does not even write the keystream to memory. `tests/allocations.rs` installs a
+  counting allocator and asserts that neither `verify` nor `uov_is_pkc_verify` allocates.
+- **Direct-filled key buffers.** `PublicKey::expand` and `keypair_from_seed` fill their fresh `Vec`
+  allocations with the keystream through a raw write path instead of zero-initialising hundreds of
+  kilobytes first; the prepared scalar matrices and the streaming window start uninitialised and
+  are written before they are read. On the signing side, `y = H(message || salt)` and the per-attempt
+  vinegar hash share one absorption of `message || salt`, so a long message is absorbed once.
 - **GFNI multiplication.** Multiplying a packed vector by a scalar is a GF(2)-linear map on each
   byte, so on a processor with GFNI it is one `gf2p8affine` per 32 bytes, or `gf2p8mul` and two
   affines for a short vector. No table is indexed by the scalar. The kernels are leaf functions that
@@ -151,17 +164,27 @@ a batch is a 2.3× win. Four things carry the rest:
   (`gf16::Scalars`) and a product is then one broadcast, one affine and one XOR. A run keeps eight
   targets in registers for all of its terms. The three products run in place, in the secret and
   public key buffers, so no buffer the size of a key is allocated and wiped; wiping the two
-  temporaries the previous version used was about a fifth of the key generation.
+  temporaries the previous version used was about a fifth of the key generation. For the 32-byte
+  vectors of signing, the matrices of four secret scalars at a time are assembled arithmetically
+  in one register and applied from there (`gf16::madd_run_32`), so a signature scalar never
+  occupies a prepared buffer that would be written, read back and wiped.
 - **One run for the public map.** Evaluation is `y = Σ (w_a·w_b)·coeff`. The 12,880 monomial values
-  are computed first, one scaled copy per row of the map, and every coefficient vector is then
-  multiplied by its value in a single pass (`gf16::madd_run_public`) that keeps eight partial sums
-  in registers and reads the matrix of each value from a table of sixteen — public data only.
-  This replaced a grouping by value that took twice as long. Without GFNI the run groups the
-  vectors by value instead, as the `pqov` reference does.
-- **One AES dispatch per window.** Expansion is AES-128-CTR over 21,600 blocks. Each 16 KiB window
-  is handed to the `ctr` crate whole, which gives one backend dispatch per window instead of a
-  dispatch per chunk; on a processor with VAES the keystream is eight AES rounds per instruction.
-  Byte-identical output on every path.
+  are computed first, one scaled copy per row of the map; on AVX2 each row is scaled with
+  `vpshufb` against a public table of the sixteen nibble products. Every coefficient vector is
+  then multiplied by its value in a single pass (`gf16::madd_run_public`) that keeps eight partial
+  sums in registers and reads the matrix of each value from a 256-entry byte-indexed table (each
+  entry is the matrix of `value & 15`) — public data only. This replaced a grouping by value that
+  took twice as long. Without GFNI the run groups the vectors by value instead, as the `pqov`
+  reference does.
+- **One AES dispatch per window, fused with evaluation.** Expansion is AES-128-CTR over 21,600
+  blocks. On x86-64 with VAES and GFNI the encryption of a 256-byte group and its multiplication
+  into the public-map accumulator run in the same loop: the eight encrypted registers of a group
+  are the eight coefficient vectors of that group, so they are multiplied by their monomial values
+  straight from registers with GFNI affines. The fused fold checks GFNI separately from the VAES
+  stream: a processor with VAES but without GFNI still uses VAES for the keystream and walks the
+  16 KiB window for evaluation. Without VAES the portable cipher processes each 16 KiB window
+  whole, which gives one backend dispatch per window, and the vectors are consumed from the
+  window. Byte-identical output on every path.
 
 ## Correctness
 
@@ -173,7 +196,10 @@ signature, all produced by the reference implementation at commit
 bit anywhere in 348,704 bytes of secret key fails the suite.
 
 `tests/abi_smoke.c` compiles against the published header and exercises the real shared library, so
-the header cannot drift from the implementation.
+the header cannot drift from the implementation. `tests/nist_kat.rs` pins four cases of the
+standard NIST round 3 KAT (`PQCsignKAT_348704.rsp`, generated by the submission's
+`PQCgenKAT_sign.c`), and `interop/nist_kat.py` runs all 100 cases through the C ABI. The standard
+FIPS 202 SHAKE-256 vectors are pinned in `src/hash.rs`.
 
 `examples/crosscheck.rs` compares this crate against a directory of intermediates dumped by a
 reference driver, which is how the per-transform agreement was established:
@@ -229,35 +255,35 @@ run on demand rather than in CI; see [`fuzz/README.md`](fuzz/README.md).
   exists to leak; the SHAKE output, the unpacked oil space and its prepared matrices are wiped when
   the function returns (`gf16::Scalars` wipes itself on drop). Signing clears the vinegar sample,
   the oil solution, the linear system and the folded vinegar on every exit path, including the
-  failure path. The library cannot clear a caller's buffers.
+  failure path. SHAKE-256 states are wiped on drop through the `zeroize` feature of the `sha3`
+  crate, so the sponge state seeded with the secret key does not linger on the stack. The library
+  cannot clear a caller's buffers.
 - **A fail-closed boundary.** Every C entry point validates its declared lengths before dereferencing
   anything, and wraps its body so an internal fault is reported as `UOV_IS_PKC_INTERNAL_ERROR` rather
   than escaping as a panic. `verify_expanded` answers `false` on a wrong-length buffer.
 - **Length contracts.** `gf16::madd` and `gf16::add` assert equal lengths. Zipping would silently
   process only the common prefix, turning a layout mistake into a wrong answer instead of a failure.
 
-Two observables remain, both inherent to the scheme and shared with the reference implementation:
+The signing retry count is an observable shared with the reference implementation: a singular oil
+system advances the counter, so the attempt count depends on secret data, and the reference marks
+its success flag defined for Valgrind for the same reason. No table is indexed by a secret scalar
+on either backend: the portable path uses branch-free `packed_mul`, the GFNI path builds matrices
+with arithmetic, and `MUL_TABLE` is retained only as a public reference table and is not on any
+signing or key-generation path. The only value-indexed table in the crate is the one
+`madd_run_public` reads for verification, and it is only ever given public values.
 
-1. **The number of vinegar attempts.** A singular oil system advances the counter, so the attempt
-   count depends on secret data. The reference marks its success flag defined for Valgrind for the
-   same reason.
-2. **The multiplication-table row, without GFNI.** On a processor without GFNI the products run
-   through `MUL_TABLE[scalar]`, which is selected by a secret scalar. The table is 4 KiB — 64 cache
-   lines — and is fully resident in L1 during a signature, so this is a microarchitectural
-   consideration rather than a practical leak, but it is not a formal constant-time guarantee. The
-   `pqov` reference uses the same table with the same property. On a processor with GFNI this
-   path is not taken; the only table indexed by a value there is the one `madd_run_public` reads,
-   and it is only ever given public values.
-
-This crate has not been independently audited. The checks above are what it can claim for itself.
+These are implementation properties, not a formal machine-level timing proof, and the crate has
+not been independently audited.
 
 ## Implementation notes
 
 - **Field.** GF(16) = GF(2)[x]/(x⁴ + x + 1). A vector of `2k` elements occupies `k` bytes: element
   `i` lives in byte `i >> 1`, in the low nibble when `i` is even and in the high nibble when `i` is
-  odd. Vector operations are table lookups over whole bytes on every processor, and on x86-64
-  processors with AVX2 and GFNI one `gf2p8affine` per 32 bytes instead; which one runs is decided
-  once per call by a cached processor-feature check, in `src/gf16.rs`.
+  odd. Secret-multiplier products are branch-free arithmetic on every processor: byte-wise
+  `packed_mul` in the portable fallback, and on x86-64 processors with AVX2 and GFNI either one
+  `gf2p8affine` per 32 bytes after building the scalar's matrix arithmetically or a short
+  `gf2p8mul` product. Which kernel runs is decided once per call by a cached processor-feature
+  check, in `src/gf16.rs`.
 - **Constants.** `src/params.rs` holds every size and the triangular-index function, so the wire
   format is stated in exactly one place.
 - **Key generation.** The oil space and the public-key seed are squeezed from SHAKE-256 over the
